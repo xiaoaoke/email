@@ -1,0 +1,270 @@
+import { invoke } from "@tauri-apps/api/core";
+
+export interface HealthStatus {
+  status: string;
+  version: string;
+  dbPath: string;
+  accountCount: number;
+}
+
+export interface ProviderPreset {
+  id: string;
+  name: string;
+  domains: string[];
+  imapHost: string;
+  imapPort: number;
+  smtpHost: string;
+  smtpPort: number;
+  useSsl: boolean;
+  requiresImapId: boolean;
+  supportsOauth2: boolean;
+  oauthOnly: boolean;
+  authHint: string;
+}
+
+export interface Account {
+  id: string;
+  email: string;
+  displayName: string;
+  providerId: string;
+  authType: string;
+  imapHost: string;
+  imapPort: number;
+  smtpHost: string;
+  smtpPort: number;
+  useSsl: boolean;
+  sortOrder: number;
+  createdAt: number;
+}
+
+export interface AccountInput {
+  email: string;
+  displayName: string;
+  providerId: string;
+  imapHost: string;
+  imapPort: number;
+  smtpHost: string;
+  smtpPort: number;
+  useSsl: boolean;
+  password: string;
+}
+
+export interface Folder {
+  id: number;
+  accountId: string;
+  name: string;
+  remoteName: string;
+  role: string;
+  uidValidity: number;
+  lastSyncedUid: number;
+  unreadCount: number;
+}
+
+export interface MessageSummary {
+  id: number;
+  accountId: string;
+  accountEmail: string;
+  folderId: number;
+  uid: number;
+  subject: string;
+  fromName: string;
+  fromAddr: string;
+  dateTs: number;
+  snippet: string;
+  isSeen: boolean;
+  isFlagged: boolean;
+  hasAttachments: boolean;
+  bodyFetched: boolean;
+}
+
+export interface AttachmentRecord {
+  id: number;
+  messageId: number;
+  partId: string | null;
+  filename: string;
+  contentType: string;
+  contentId: string | null;
+  size: number;
+  savedPath: string | null;
+  isDownloaded: boolean;
+}
+
+export interface MessageDetail {
+  id: number;
+  accountId: string;
+  folderId: number;
+  uid: number;
+  messageId: string | null;
+  subject: string;
+  fromName: string;
+  fromAddr: string;
+  to: string[];
+  cc: string[];
+  dateTs: number;
+  isSeen: boolean;
+  isFlagged: boolean;
+  textPlain: string | null;
+  textHtml: string | null;
+  attachments: AttachmentRecord[];
+}
+
+export interface SyncSummary {
+  syncedFolders: number;
+  newMessages: number;
+  errors: string[];
+}
+
+export interface AttachmentListItem {
+  id: number;
+  messageId: number;
+  filename: string;
+  contentType: string;
+  size: number;
+  savedPath: string | null;
+  subject: string;
+  fromName: string;
+  dateTs: number;
+  accountEmail: string;
+}
+
+export interface ThreadItem {
+  id: number;
+  subject: string;
+  fromName: string;
+  fromAddr: string;
+  dateTs: number;
+  snippet: string;
+  isSeen: boolean;
+}
+
+export interface SendEmailInput {
+  accountId: string;
+  to: string[];
+  cc: string[];
+  subject: string;
+  textPlain: string;
+  textHtml: string | null;
+  inReplyTo: string | null;
+  references: string | null;
+  attachmentPaths: string[];
+}
+
+export function isTauriRuntime(): boolean {
+  return typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
+}
+
+export const healthCheck = () => invoke<HealthStatus>("health_check");
+export const detectProvider = (email: string) =>
+  invoke<ProviderPreset | null>("detect_provider", { email });
+export const listProviders = () => invoke<ProviderPreset[]>("list_providers");
+
+export interface NetworkOAuthSettings {
+  proxy: {
+    enabled: boolean;
+    url: string;
+  };
+  oauth: {
+    googleClientId: string;
+    googleClientSecret: string;
+    microsoftClientId: string;
+  };
+}
+
+export interface OAuthAccountInput {
+  email: string;
+  displayName: string;
+  providerId: string;
+}
+
+export const testAccountConnection = (input: AccountInput) =>
+  invoke<string>("test_account_connection", { input });
+export const addAccount = (input: AccountInput) =>
+  invoke<Account>("add_account", { input });
+export const addOAuthAccount = (input: OAuthAccountInput) =>
+  invoke<Account>("add_oauth_account", { input });
+export const getNetworkOAuthSettings = () =>
+  invoke<NetworkOAuthSettings>("get_network_oauth_settings");
+export const saveNetworkOAuthSettings = (settings: NetworkOAuthSettings) =>
+  invoke<void>("save_network_oauth_settings", { settings });
+export const listAccounts = () => invoke<Account[]>("list_accounts");
+export const renameAccount = (accountId: string, displayName: string) =>
+  invoke<void>("rename_account", { accountId, displayName });
+export const reorderAccounts = (accountIds: string[]) =>
+  invoke<void>("reorder_accounts", { accountIds });
+export const deleteAccount = (accountId: string) =>
+  invoke<void>("delete_account", { accountId });
+
+export const listFolders = (accountId?: string) =>
+  invoke<Folder[]>("list_folders", { accountId: accountId ?? null });
+
+export const syncAccount = (accountId?: string, folderId?: number) =>
+  invoke<SyncSummary>("sync_account", {
+    accountId: accountId ?? null,
+    folderId: folderId ?? null,
+  });
+
+export const loadOlderMessages = (folderId: number, limit?: number) =>
+  invoke<number>("load_older_messages", {
+    folderId,
+    limit: limit ?? 50,
+  });
+
+export const listMessages = (params: {
+  scope: "all_inboxes" | "flagged" | "folder" | "account_inbox";
+  accountId?: string;
+  folderId?: number;
+  limit?: number;
+  offset?: number;
+}) =>
+  invoke<MessageSummary[]>("list_messages", {
+    scope: params.scope,
+    accountId: params.accountId ?? null,
+    folderId: params.folderId ?? null,
+    limit: params.limit ?? 200,
+    offset: params.offset ?? 0,
+  });
+
+export const getMessageDetail = (messageId: number) =>
+  invoke<MessageDetail>("get_message_detail", { messageId });
+
+export const setMessageSeen = (messageId: number, isSeen: boolean) =>
+  invoke<void>("set_message_seen", { messageId, isSeen });
+
+export const setMessageFlagged = (messageId: number, isFlagged: boolean) =>
+  invoke<void>("set_message_flagged", { messageId, isFlagged });
+
+export const sendEmail = (input: SendEmailInput) =>
+  invoke<string>("send_email", { input });
+
+export const deleteMessage = (messageId: number) =>
+  invoke<void>("delete_message", { messageId });
+
+export const moveMessage = (messageId: number, targetFolderId: number) =>
+  invoke<void>("move_message", { messageId, targetFolderId });
+
+export const openAttachment = (attachmentId: number) =>
+  invoke<void>("open_attachment", { attachmentId });
+
+export const saveAttachmentAs = (
+  attachmentId: number,
+  destinationPath: string
+) => invoke<void>("save_attachment_as", { attachmentId, destinationPath });
+
+export const searchMessages = (
+  query: string,
+  accountId?: string,
+  limit?: number
+) =>
+  invoke<MessageSummary[]>("search_messages", {
+    query,
+    accountId: accountId ?? null,
+    limit: limit ?? 100,
+  });
+
+export const listThreadMessages = (messageId: number) =>
+  invoke<ThreadItem[]>("list_thread_messages", { messageId });
+
+export const listAllAttachments = (limit?: number) =>
+  invoke<AttachmentListItem[]>("list_all_attachments", {
+    limit: limit ?? 200,
+  });

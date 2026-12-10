@@ -1,0 +1,162 @@
+use crate::storage::db::Account;
+use anyhow::{anyhow, Context, Result};
+use lettre::message::{Attachment, Mailbox, MultiPart, SinglePart};
+use lettre::transport::smtp::authentication::{Credentials, Mechanism};
+use lettre::transport::smtp::client::{Tls, TlsParameters};
+use lettre::{AsyncSmtpTransport, AsyncTransport, Message, Tokio1Executor};
+use std::path::Path;
+use std::time::Duration;
+use tokio::fs;
+
+#[derive(Debug, Clone)]
+pub struct OutgoingEmail {
+    pub to: Vec<String>,
+    pub cc: Vec<String>,
+    pub subject: String,
+    pub text_plain: String,
+    pub text_html: Option<String>,
+    pub in_reply_to: Option<String>,
+    pub references: Option<String>,
+    pub attachment_paths: Vec<String>,
+}
+
+pub async fn send_email(account: &Account, password: &str, mail: &OutgoingEmail) -> Result<()> {
+    if mail.to.is_empty() {
+        return Err(anyhow!("请至少填写一个收件人地址"));
+    }
+
+    let from_mailbox = if account.display_name.trim().is_empty()
+        || account.display_name.trim() == account.email.trim()
+    {
+        account
+            .email
+            .parse::<Mailbox>()
+            .with_context(|| format!("发件人邮箱格式无效: {}", account.email))?
+    } else {
+        Mailbox::new(
+            Some(account.display_name.clone()),
+            account
+                .email
+                .parse()
+                .with_context(|| format!("发件人邮箱格式无效: {}", account.email))?,
+        )
+    };
+
+    let mut builder = Message::builder()
+        .from(from_mailbox)
+        .subject(&mail.subject);
+
+    for addr in &mail.to {
+        let trimmed = addr.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let mbox = trimmed
+            .parse::<Mailbox>()
+            .with_context(|| format!("收件人地址格式无效: {trimmed}"))?;
+        builder = builder.to(mbox);
+    }
+
+    for addr in &mail.cc {
+        let trimmed = addr.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let mbox = trimmed
+            .parse::<Mailbox>()
+            .with_context(|| format!("抄送地址格式无效: {trimmed}"))?;
+        builder = builder.cc(mbox);
+    }
+
+    if let Some(ref reply_to) = mail.in_reply_to {
+        if !reply_to.trim().is_empty() {
+            builder = builder.in_reply_to(reply_to.trim().to_string());
+        }
+    }
+
+    if let Some(ref refs) = mail.references {
+        if !refs.trim().is_empty() {
+            builder = builder.references(refs.trim().to_string());
+        }
+    }
+
+    let html_body = mail
+        .text_html
+        .clone()
+        .unwrap_or_else(|| plain_to_basic_html(&mail.text_plain));
+
+    let body_part = MultiPart::alternative_plain_html(mail.text_plain.clone(), html_body);
+
+    let message = if mail.attachment_paths.is_empty() {
+        builder
+            .multipart(body_part)
+            .context("构建邮件报文失败")?
+    } else {
+        let mut mixed = MultiPart::mixed().multipart(body_part);
+        for raw_path in &mail.attachment_paths {
+            let path = Path::new(raw_path);
+            let filename = path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("attachment")
+                .to_string();
+            let bytes = fs::read(path)
+                .await
+                .with_context(|| format!("读取附件失败: {raw_path}"))?;
+            let mime_str = mime_guess::from_path(path)
+                .first_or_octet_stream()
+                .essence_str()
+                .to_string();
+            let content_type = mime_str
+                .parse()
+                .unwrap_or_else(|_| lettre::message::header::ContentType::TEXT_PLAIN);
+            let part: SinglePart = Attachment::new(filename).body(bytes, content_type);
+            mixed = mixed.singlepart(part);
+        }
+        builder.multipart(mixed).context("构建带附件邮件报文失败")?
+    };
+
+    let tls_params = TlsParameters::new(account.smtp_host.clone())
+        .with_context(|| format!("初始化 SMTP TLS 参数失败: {}", account.smtp_host))?;
+
+    // 465 端口使用隐式 SSL/TLS Wrapper，其余（如 587）使用 STARTTLS
+    let tls_mode = if account.smtp_port == 465 {
+        Tls::Wrapper(tls_params)
+    } else if account.use_ssl {
+        Tls::Required(tls_params)
+    } else {
+        Tls::Opportunistic(tls_params)
+    };
+
+    let creds = Credentials::new(account.email.clone(), password.to_string());
+    let mut mailer_builder =
+        AsyncSmtpTransport::<Tokio1Executor>::builder_dangerous(&account.smtp_host)
+            .port(account.smtp_port)
+            .tls(tls_mode)
+            .credentials(creds)
+            .timeout(Some(Duration::from_secs(20)));
+
+    if account.auth_type == "oauth2" {
+        mailer_builder = mailer_builder.authentication(vec![Mechanism::Xoauth2]);
+    }
+
+    let mailer = mailer_builder.build();
+
+    mailer
+        .send(message)
+        .await
+        .context("SMTP 发送邮件失败，请检查 SMTP 服务器、端口与授权码")?;
+
+    Ok(())
+}
+
+fn plain_to_basic_html(plain: &str) -> String {
+    let escaped = plain
+        .replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('\n', "<br />");
+    format!(
+        "<div style=\"font-family:-apple-system,BlinkMacSystemFont,'Segoe UI','PingFang SC','Microsoft YaHei',sans-serif;font-size:14px;line-height:1.6;\">{escaped}</div>"
+    )
+}

@@ -1,0 +1,82 @@
+@import "tailwindcss";
+
+html,
+body,
+#root {
+  height: 100%;
+  margin: 0;
+  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC",
+    "Microsoft YaHei", sans-serif;
+}
+
+[contenteditable][data-placeholder]:empty::before {
+  content: attr(data-placeholder);
+  color: #94a3b8;
+  pointer-events: none;
+}
+
+/* 富媒体邮件编辑区排版恢复（抵消 Tailwind Preflight 重置） */
+.mail-editor ul {
+  list-style-type: disc;
+  padding-left: 1.5rem;
+  margin: 0.5rem 0;
+}
+
+.mail-editor ol {
+  list-style-type: decimal;
+  padding-left: 1.5rem;
+  margin: 0.5rem 0;
+}
+
+.mail-editor li {
+  margin: 0.2rem 0;
+}
+
+.mail-editor blockquote {
+  margin: 0.6rem 0;
+  padding: 0.4rem 0.9rem;
+  border-left: 3px solid #94a3b8;
+  background-color: #f8fafc;
+  color: #475569;
+}
+
+.mail-editor a {
+  color: #2563eb;
+  text-decoration: underline;
+}
+
+.mail-editor hr {
+  border: 0;
+  border-top: 1px solid #cbd5e1;
+  margin: 0.9rem 0;
+}
+
+.mail-editor img {
+  max-width: min(100%, 680px);
+  height: auto;
+  border-radius: 6px;
+  margin: 0.6rem 0;
+  display: block;
+}
+
+.mail-editor table {
+  border-collapse: collapse;
+  width: 100%;
+  margin: 0.75rem 0;
+  font-size: 13px;
+}
+
+.mail-editor th,
+.mail-editor td {
+  border: 1px solid #cbd5e1;
+  padding: 6px 10px;
+  min-width: 64px;
+  text-align: left;
+  vertical-align: top;
+}
+
+.mail-editor th {
+  background-color: #f1f5f9;
+  font-weight: 600;
+  color: #1e293b;
+}
