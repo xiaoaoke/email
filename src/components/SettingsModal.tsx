@@ -1,27 +1,62 @@
 import { useEffect, useState } from "react";
-import { FileSignature, Globe, Image, KeyRound, Loader2, Save, X } from "lucide-react";
 import {
+  Bell,
+  FileSignature,
+  Globe,
+  HardDrive,
+  Image,
+  KeyRound,
+  Loader2,
+  Power,
+  Save,
+  Trash2,
+  X,
+} from "lucide-react";
+import {
+  clearLocalCache,
+  getAppPreferences,
+  getCacheStats,
   getNetworkOAuthSettings,
+  saveAppPreferences,
   saveNetworkOAuthSettings,
+  type Account,
+  type CacheStats,
   type NetworkOAuthSettings,
 } from "../api/client";
 
 interface SettingsModalProps {
   open: boolean;
+  accounts: Account[];
   autoLoadRemoteImages: boolean;
   onChangeAutoLoadRemoteImages: (next: boolean) => void;
+  notifySoundEnabled: boolean;
+  onChangeNotifySoundEnabled: (next: boolean) => void;
   mailSignature: string;
   onChangeMailSignature: (next: string) => void;
+  accountSignatures: Record<string, string>;
+  onChangeAccountSignatures: (next: Record<string, string>) => void;
   onClose: () => void;
   onSaved: (msg: string) => void;
 }
 
+function formatCacheSize(bytes: number): string {
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+  if (bytes < 1024 * 1024 * 1024) return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
+  return `${(bytes / (1024 * 1024 * 1024)).toFixed(2)} GB`;
+}
+
 export default function SettingsModal({
   open,
+  accounts,
   autoLoadRemoteImages,
   onChangeAutoLoadRemoteImages,
+  notifySoundEnabled,
+  onChangeNotifySoundEnabled,
   mailSignature,
   onChangeMailSignature,
+  accountSignatures,
+  onChangeAccountSignatures,
   onClose,
   onSaved,
 }: SettingsModalProps) {
@@ -31,7 +66,15 @@ export default function SettingsModal({
   const [googleClientId, setGoogleClientId] = useState("");
   const [googleClientSecret, setGoogleClientSecret] = useState("");
   const [remoteImagesDraft, setRemoteImagesDraft] = useState(autoLoadRemoteImages);
+  const [soundDraft, setSoundDraft] = useState(notifySoundEnabled);
+  const [autostartDraft, setAutostartDraft] = useState(false);
+  const [popupDraft, setPopupDraft] = useState(true);
+  const [signatureTarget, setSignatureTarget] = useState<string>("__global__");
   const [signatureDraft, setSignatureDraft] = useState(mailSignature);
+  const [accountSigsDraft, setAccountSigsDraft] =
+    useState<Record<string, string>>(accountSignatures);
+  const [cacheStats, setCacheStats] = useState<CacheStats | null>(null);
+  const [clearingCache, setClearingCache] = useState(false);
   const [saving, setSaving] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
 
@@ -39,7 +82,10 @@ export default function SettingsModal({
     if (!open) return;
     setErrorMsg(null);
     setRemoteImagesDraft(autoLoadRemoteImages);
+    setSoundDraft(notifySoundEnabled);
+    setSignatureTarget("__global__");
     setSignatureDraft(mailSignature);
+    setAccountSigsDraft(accountSignatures);
     void getNetworkOAuthSettings()
       .then((s) => {
         setProxyEnabled(s.proxy.enabled);
@@ -49,6 +95,15 @@ export default function SettingsModal({
         setGoogleClientSecret(s.oauth.googleClientSecret);
       })
       .catch((err) => setErrorMsg(String(err)));
+    void getAppPreferences()
+      .then((p) => {
+        setAutostartDraft(p.autostart);
+        setPopupDraft(p.notifyPopupEnabled);
+      })
+      .catch(() => {});
+    void getCacheStats()
+      .then((c) => setCacheStats(c))
+      .catch(() => {});
   }, [open]);
 
   useEffect(() => {
@@ -61,6 +116,29 @@ export default function SettingsModal({
   }, [open, saving, onClose]);
 
   if (!open) return null;
+
+  const handleClearCache = async () => {
+    if (
+      !window.confirm(
+        "确定清理所有已缓存的邮件正文和附件文件吗？（账号、文件夹与邮件列表将完整保留，重开邮件时按需重新加载）"
+      )
+    ) {
+      return;
+    }
+    setClearingCache(true);
+    setErrorMsg(null);
+    try {
+      const freed = await clearLocalCache();
+      setCacheStats({ totalBytes: 0, fileCount: 0 });
+      onSaved(
+        `已清理 ${freed.fileCount} 个缓存文件，释放 ${formatCacheSize(freed.totalBytes)}`
+      );
+    } catch (err) {
+      setErrorMsg(`清理缓存失败：${String(err)}`);
+    } finally {
+      setClearingCache(false);
+    }
+  };
 
   const handleSave = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -79,9 +157,15 @@ export default function SettingsModal({
         },
       };
       await saveNetworkOAuthSettings(payload);
+      await saveAppPreferences({
+        autostart: autostartDraft,
+        notifyPopupEnabled: popupDraft,
+      });
       onChangeAutoLoadRemoteImages(remoteImagesDraft);
+      onChangeNotifySoundEnabled(soundDraft);
       onChangeMailSignature(signatureDraft);
-      onSaved("代理、OAuth2、阅读隐私与邮件签名设置已保存");
+      onChangeAccountSignatures(accountSigsDraft);
+      onSaved("全部偏好、代理、签名与提醒设置已保存");
       onClose();
     } catch (err) {
       setErrorMsg(String(err));
@@ -106,7 +190,7 @@ export default function SettingsModal({
             id="settings-modal-title"
             className="text-base font-semibold text-slate-900"
           >
-            网络代理与海外邮箱 OAuth2 设置
+            应用偏好、签名与网络设置
           </h2>
           <button
             type="button"
@@ -142,22 +226,123 @@ export default function SettingsModal({
             </p>
           </section>
 
-          {/* 默认个人邮件签名 */}
-          <section className="space-y-2 rounded-lg border border-slate-200 bg-slate-50/70 p-3.5">
+          {/* 系统与提醒设置 */}
+          <section className="space-y-2.5 rounded-lg border border-slate-200 bg-slate-50/70 p-3.5">
             <div className="flex items-center gap-2 text-sm font-semibold text-slate-800">
-              <FileSignature className="h-4 w-4 text-blue-600" />
-              <span>默认邮件签名（发信时自动插入）</span>
+              <Bell className="h-4 w-4 text-blue-600" />
+              <span>系统启动与新邮件提醒</span>
+            </div>
+            <div className="space-y-2 text-xs text-slate-700">
+              <label className="flex cursor-pointer items-center justify-between">
+                <span className="inline-flex items-center gap-1.5">
+                  <Power className="h-3.5 w-3.5 text-slate-500" />
+                  Windows 开机自动启动 聚邮 HubMail
+                </span>
+                <input
+                  type="checkbox"
+                  checked={autostartDraft}
+                  onChange={(e) => setAutostartDraft(e.target.checked)}
+                  className="h-4 w-4 accent-blue-600"
+                />
+              </label>
+              <label className="flex cursor-pointer items-center justify-between">
+                <span>收到新邮件时弹出右下角桌面提醒弹窗</span>
+                <input
+                  type="checkbox"
+                  checked={popupDraft}
+                  onChange={(e) => setPopupDraft(e.target.checked)}
+                  className="h-4 w-4 accent-blue-600"
+                />
+              </label>
+              <label className="flex cursor-pointer items-center justify-between">
+                <span>收到新邮件时播放提示音</span>
+                <input
+                  type="checkbox"
+                  checked={soundDraft}
+                  onChange={(e) => setSoundDraft(e.target.checked)}
+                  className="h-4 w-4 accent-blue-600"
+                />
+              </label>
+            </div>
+          </section>
+
+          {/* 邮件签名（支持全局默认与按账号区分） */}
+          <section className="space-y-2 rounded-lg border border-slate-200 bg-slate-50/70 p-3.5">
+            <div className="flex items-center justify-between gap-2">
+              <div className="flex items-center gap-2 text-sm font-semibold text-slate-800">
+                <FileSignature className="h-4 w-4 text-blue-600" />
+                <span>个人邮件签名</span>
+              </div>
+              <select
+                value={signatureTarget}
+                onChange={(e) => setSignatureTarget(e.target.value)}
+                aria-label="选择配置签名的账号"
+                className="max-w-48 truncate rounded-md border border-slate-300 bg-white px-2 py-1 text-xs text-slate-700 outline-none focus:border-blue-600"
+              >
+                <option value="__global__">全局默认签名</option>
+                {accounts.map((acc) => (
+                  <option key={acc.id} value={acc.id}>
+                    {acc.displayName} ({acc.email})
+                  </option>
+                ))}
+              </select>
             </div>
             <textarea
               rows={3}
-              value={signatureDraft}
-              onChange={(e) => setSignatureDraft(e.target.value)}
-              placeholder={"例如：\n张三 | 产品经理\n电话：138-0000-0000"}
+              value={
+                signatureTarget === "__global__"
+                  ? signatureDraft
+                  : (accountSigsDraft[signatureTarget] ?? "")
+              }
+              onChange={(e) => {
+                const val = e.target.value;
+                if (signatureTarget === "__global__") {
+                  setSignatureDraft(val);
+                } else {
+                  setAccountSigsDraft((prev) => ({
+                    ...prev,
+                    [signatureTarget]: val,
+                  }));
+                }
+              }}
+              placeholder={
+                signatureTarget === "__global__"
+                  ? "例如：\n张三 | 产品经理\n电话：138-0000-0000"
+                  : "留空则自动沿用「全局默认签名」；填写后该发件账号优先使用此专属签名"
+              }
               className="w-full resize-none rounded-lg border border-slate-300 bg-white px-3 py-2 text-xs leading-relaxed text-slate-900 outline-none focus:border-blue-600"
             />
             <p className="text-[11px] text-slate-500">
-              留空则不插入签名；填写后将在写新邮件、回复或转发时自动附在正文下方。
+              写新邮件、回复或转发时将自动按所选发件账号插入对应签名。
             </p>
+          </section>
+
+          {/* 本地磁盘缓存管理 */}
+          <section className="flex items-center justify-between gap-3 rounded-lg border border-slate-200 bg-slate-50/70 p-3.5">
+            <div className="space-y-0.5">
+              <div className="flex items-center gap-2 text-sm font-semibold text-slate-800">
+                <HardDrive className="h-4 w-4 text-blue-600" />
+                <span>本地正文与附件缓存</span>
+              </div>
+              <p className="text-[11px] text-slate-500">
+                {cacheStats
+                  ? `当前占用 ${formatCacheSize(cacheStats.totalBytes)}（共 ${cacheStats.fileCount} 个文件）`
+                  : "正在统计缓存体积..."}
+              </p>
+            </div>
+            <button
+              type="button"
+              onClick={() => void handleClearCache()}
+              disabled={clearingCache || !cacheStats || cacheStats.fileCount === 0}
+              className="inline-flex shrink-0 cursor-pointer items-center gap-1 rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 transition hover:border-rose-300 hover:bg-rose-50 hover:text-rose-700 disabled:cursor-not-allowed disabled:opacity-50"
+            >
+              {clearingCache ? (
+                <Loader2 className="h-3.5 w-3.5 animate-spin" />
+              ) : (
+                <Trash2 className="h-3.5 w-3.5" />
+              )}
+              一键清理缓存
+            </button>
           </section>
 
           {/* 本地代理配置 */}

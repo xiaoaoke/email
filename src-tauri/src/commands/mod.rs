@@ -1,6 +1,7 @@
 use crate::core::{imap, keyring, mime, oauth, providers, proxy, smtp};
 use crate::storage::db::{
-    Account, AttachmentListItem, Folder, LocalDraft, MessageDetail, MessageSummary, ThreadItem,
+    Account, AttachmentListItem, ContactSuggestion, Folder, LocalDraft, MessageDetail,
+    MessageSummary, ThreadItem,
 };
 use crate::AppState;
 use serde::{Deserialize, Serialize};
@@ -1584,4 +1585,242 @@ pub fn delete_draft(state: State<'_, AppState>, draft_id: String) -> Result<(), 
         .db
         .delete_draft(&draft_id)
         .map_err(|e| format!("删除草稿失败: {e}"))
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CacheStats {
+    pub total_bytes: u64,
+    pub file_count: u64,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AppPreferences {
+    pub autostart: bool,
+    pub notify_popup_enabled: bool,
+}
+
+#[tauri::command]
+pub async fn reauthorize_oauth_account(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    account_id: String,
+) -> Result<String, String> {
+    let account = state
+        .db
+        .get_account(&account_id)
+        .map_err(|e| format!("查询账号失败: {e}"))?
+        .ok_or_else(|| "账号不存在".to_string())?;
+    if account.auth_type != "oauth2" {
+        return Err("仅 OAuth2 授权账号支持浏览器重新授权".to_string());
+    }
+
+    let proxy_cfg = proxy::load_proxy_config(&state.db);
+    let oauth_cfg = oauth::load_oauth_settings(&state.db);
+    let token_bundle = oauth::authorize_in_browser(
+        &app,
+        &account.provider_id,
+        &oauth_cfg,
+        &account.email,
+        &proxy_cfg,
+    )
+    .await
+    .map_err(|e| format!("{e:#}"))?;
+
+    // 先用新令牌验证 IMAP 登录通过再覆盖凭据，保留全部本地邮件缓存
+    let mut session = imap::connect_and_login(
+        &account.imap_host,
+        account.imap_port,
+        &account.email,
+        &token_bundle.access_token,
+        "oauth2",
+        Some(&proxy_cfg),
+    )
+    .await
+    .map_err(|e| format!("新 OAuth2 令牌登录验证失败: {e:#}"))?;
+    let _ = session.logout().await;
+
+    oauth::save_token_bundle(&account.id, &token_bundle)
+        .map_err(|e| format!("保存新 OAuth2 令牌失败: {e:#}"))?;
+
+    state.idle_manager.stop_for_account(&account.id);
+    state
+        .idle_manager
+        .start_for_account(app, account.id.clone());
+
+    Ok(format!("已为 {} 更新 OAuth2 授权令牌", account.email))
+}
+
+#[tauri::command]
+pub fn list_contacts(
+    state: State<'_, AppState>,
+    query: Option<String>,
+    limit: Option<i64>,
+) -> Result<Vec<ContactSuggestion>, String> {
+    state
+        .db
+        .list_contacts(query.as_deref().unwrap_or(""), limit.unwrap_or(12))
+        .map_err(|e| format!("查询历史联系人失败: {e}"))
+}
+
+fn dir_stats_recursive(dir: &std::path::Path) -> (u64, u64) {
+    let mut total_bytes = 0u64;
+    let mut file_count = 0u64;
+    if let Ok(entries) = std::fs::read_dir(dir) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if let Ok(meta) = entry.metadata() {
+                if meta.is_file() {
+                    total_bytes = total_bytes.saturating_add(meta.len());
+                    file_count = file_count.saturating_add(1);
+                } else if meta.is_dir() {
+                    let (b, c) = dir_stats_recursive(&path);
+                    total_bytes = total_bytes.saturating_add(b);
+                    file_count = file_count.saturating_add(c);
+                }
+            }
+        }
+    }
+    (total_bytes, file_count)
+}
+
+#[tauri::command]
+pub fn get_cache_stats(state: State<'_, AppState>) -> Result<CacheStats, String> {
+    let (total_bytes, file_count) = dir_stats_recursive(&state.cache_dir);
+    Ok(CacheStats {
+        total_bytes,
+        file_count,
+    })
+}
+
+#[tauri::command]
+pub async fn clear_local_cache(state: State<'_, AppState>) -> Result<CacheStats, String> {
+    let before = dir_stats_recursive(&state.cache_dir);
+    if state.cache_dir.exists() {
+        let mut rd = tokio::fs::read_dir(&state.cache_dir)
+            .await
+            .map_err(|e| format!("读取缓存目录失败: {e}"))?;
+        while let Ok(Some(entry)) = rd.next_entry().await {
+            let p = entry.path();
+            if p.is_dir() {
+                let _ = tokio::fs::remove_dir_all(&p).await;
+            } else {
+                let _ = tokio::fs::remove_file(&p).await;
+            }
+        }
+    }
+    state
+        .db
+        .clear_body_cache_records()
+        .map_err(|e| format!("重置本地缓存索引失败: {e}"))?;
+    Ok(CacheStats {
+        total_bytes: before.0,
+        file_count: before.1,
+    })
+}
+
+#[cfg(target_os = "windows")]
+fn read_windows_autostart() -> bool {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x08000000;
+    std::process::Command::new("reg")
+        .args([
+            "query",
+            r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run",
+            "/v",
+            "HubMail",
+        ])
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()
+        .map(|o| o.status.success())
+        .unwrap_or(false)
+}
+
+#[cfg(not(target_os = "windows"))]
+fn read_windows_autostart() -> bool {
+    false
+}
+
+#[cfg(target_os = "windows")]
+fn write_windows_autostart(enabled: bool) -> Result<(), String> {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x08000000;
+    if enabled {
+        let exe = std::env::current_exe()
+            .map_err(|e| format!("获取程序路径失败: {e}"))?
+            .to_string_lossy()
+            .into_owned();
+        let quoted = format!("\"{exe}\"");
+        let status = std::process::Command::new("reg")
+            .args([
+                "add",
+                r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run",
+                "/v",
+                "HubMail",
+                "/t",
+                "REG_SZ",
+                "/d",
+                &quoted,
+                "/f",
+            ])
+            .creation_flags(CREATE_NO_WINDOW)
+            .status()
+            .map_err(|e| format!("写入开机自启注册表失败: {e}"))?;
+        if !status.success() {
+            return Err("写入开机自启注册表返回非零状态".to_string());
+        }
+    } else {
+        let _ = std::process::Command::new("reg")
+            .args([
+                "delete",
+                r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run",
+                "/v",
+                "HubMail",
+                "/f",
+            ])
+            .creation_flags(CREATE_NO_WINDOW)
+            .status();
+    }
+    Ok(())
+}
+
+#[cfg(not(target_os = "windows"))]
+fn write_windows_autostart(_enabled: bool) -> Result<(), String> {
+    Ok(())
+}
+
+#[tauri::command]
+pub fn get_app_preferences(state: State<'_, AppState>) -> Result<AppPreferences, String> {
+    let notify_popup_enabled = state
+        .db
+        .get_setting("notify_popup_enabled")
+        .ok()
+        .flatten()
+        .map(|v| v != "false")
+        .unwrap_or(true);
+    Ok(AppPreferences {
+        autostart: read_windows_autostart(),
+        notify_popup_enabled,
+    })
+}
+
+#[tauri::command]
+pub fn save_app_preferences(
+    state: State<'_, AppState>,
+    prefs: AppPreferences,
+) -> Result<(), String> {
+    write_windows_autostart(prefs.autostart)?;
+    state
+        .db
+        .set_setting(
+            "notify_popup_enabled",
+            if prefs.notify_popup_enabled {
+                "true"
+            } else {
+                "false"
+            },
+        )
+        .map_err(|e| format!("保存提醒设置失败: {e}"))?;
+    Ok(())
 }

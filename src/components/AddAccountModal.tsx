@@ -12,6 +12,7 @@ import {
   addAccount,
   addOAuthAccount,
   detectProvider,
+  reauthorizeOAuthAccount,
   testAccountConnection,
   updateAccount,
   type Account,
@@ -51,6 +52,7 @@ export default function AddAccountModal({
 
   const [testing, setTesting] = useState(false);
   const [submitting, setSubmitting] = useState(false);
+  const [reauthorizing, setReauthorizing] = useState(false);
   const [detecting, setDetecting] = useState(false);
   const [testSuccess, setTestSuccess] = useState<string | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
@@ -172,6 +174,21 @@ export default function AddAccountModal({
       setErrorMsg(String(err));
     } finally {
       setTesting(false);
+    }
+  };
+
+  const handleReauthorizeOAuth = async () => {
+    if (!editingAccount) return;
+    setErrorMsg(null);
+    setTestSuccess(null);
+    setReauthorizing(true);
+    try {
+      const msg = await reauthorizeOAuthAccount(editingAccount.id);
+      setTestSuccess(msg);
+    } catch (err) {
+      setErrorMsg(String(err));
+    } finally {
+      setReauthorizing(false);
     }
   };
 
@@ -385,16 +402,39 @@ export default function AddAccountModal({
               </p>
             </div>
           ) : (
-            <div className="rounded-lg border border-slate-200 bg-slate-50 p-3 text-xs text-slate-600 space-y-1.5">
+            <div className="rounded-lg border border-slate-200 bg-slate-50 p-3 text-xs text-slate-600 space-y-2">
               <div className="font-medium text-slate-800">
                 OAuth2 现代安全授权模式
               </div>
-              <p>
-                点击下方按钮将拉起系统浏览器完成 {preset?.name ?? "海外邮箱"} 登录授权，令牌自动加密保存并在过期前静默刷新。
-              </p>
-              <p className="text-slate-500">
-                若尚未填写 Client ID 或需要代理访问，请先点击右上角「代理/OAuth设置」。
-              </p>
+              {isEditing ? (
+                <>
+                  <p>
+                    当前账号使用 OAuth2 令牌登录。若令牌已过期或被撤销，可点击下方按钮原地重新授权，保留全部本地邮件与缓存。
+                  </p>
+                  <button
+                    type="button"
+                    onClick={() => void handleReauthorizeOAuth()}
+                    disabled={reauthorizing || submitting}
+                    className="inline-flex cursor-pointer items-center gap-1.5 rounded-md border border-blue-200 bg-white px-3 py-1.5 text-xs font-medium text-blue-700 transition hover:bg-blue-50 disabled:opacity-60"
+                  >
+                    {reauthorizing ? (
+                      <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                    ) : (
+                      <ExternalLink className="h-3.5 w-3.5" />
+                    )}
+                    {reauthorizing ? "等待浏览器重新授权..." : "浏览器原地重新授权"}
+                  </button>
+                </>
+              ) : (
+                <>
+                  <p>
+                    点击下方按钮将拉起系统浏览器完成 {preset?.name ?? "海外邮箱"} 登录授权，令牌自动加密保存并在过期前静默刷新。
+                  </p>
+                  <p className="text-slate-500">
+                    若尚未填写 Client ID 或需要代理访问，请先点击右上角「代理/OAuth设置」。
+                  </p>
+                </>
+              )}
             </div>
           )}
 

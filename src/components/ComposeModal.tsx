@@ -11,9 +11,11 @@ import {
 } from "lucide-react";
 import {
   deleteDraft,
+  listContacts,
   saveDraft,
   sendEmail,
   type Account,
+  type ContactSuggestion,
   type LocalDraft,
 } from "../api/client";
 import { sanitizeMailHtml } from "../utils/mailHtml";
@@ -51,9 +53,115 @@ interface ComposeModalProps {
   draft: ComposeDraft | null;
   autoLoadRemoteImages: boolean;
   mailSignature: string;
+  accountSignatures?: Record<string, string>;
   onClose: () => void;
   onSent: (msg: string, accountId: string) => void;
   onDraftChanged?: () => void;
+}
+
+function AddressAutocompleteInput({
+  id,
+  value,
+  onChange,
+  placeholder,
+}: {
+  id: string;
+  value: string;
+  onChange: (next: string) => void;
+  placeholder: string;
+}) {
+  const [focused, setFocused] = useState(false);
+  const [items, setItems] = useState<ContactSuggestion[]>([]);
+  const [activeIdx, setActiveIdx] = useState(0);
+
+  const lastToken = useMemo(() => {
+    const parts = value.split(/[,;，；]/);
+    return (parts[parts.length - 1] ?? "").trim();
+  }, [value]);
+
+  useEffect(() => {
+    if (!focused) {
+      setItems([]);
+      return;
+    }
+    const timer = setTimeout(() => {
+      void listContacts(lastToken, 8)
+        .then((res) => {
+          setItems(res);
+          setActiveIdx(0);
+        })
+        .catch(() => setItems([]));
+    }, 120);
+    return () => clearTimeout(timer);
+  }, [lastToken, focused]);
+
+  const applySuggestion = (c: ContactSuggestion) => {
+    const idx = Math.max(
+      value.lastIndexOf(","),
+      value.lastIndexOf(";"),
+      value.lastIndexOf("，"),
+      value.lastIndexOf("；")
+    );
+    const prefix = idx >= 0 ? `${value.slice(0, idx + 1)} ` : "";
+    onChange(`${prefix}${c.email}, `);
+    setItems([]);
+  };
+
+  return (
+    <div className="relative flex-1">
+      <input
+        id={id}
+        type="text"
+        value={value}
+        onFocus={() => setFocused(true)}
+        onBlur={() => setTimeout(() => setFocused(false), 150)}
+        onChange={(e) => onChange(e.target.value)}
+        onKeyDown={(e) => {
+          if (!focused || items.length === 0) return;
+          if (e.key === "ArrowDown") {
+            e.preventDefault();
+            setActiveIdx((i) => (i + 1) % items.length);
+          } else if (e.key === "ArrowUp") {
+            e.preventDefault();
+            setActiveIdx((i) => (i - 1 + items.length) % items.length);
+          } else if (e.key === "Enter" || e.key === "Tab") {
+            if (lastToken.length > 0 && items[activeIdx]) {
+              e.preventDefault();
+              applySuggestion(items[activeIdx]);
+            }
+          } else if (e.key === "Escape") {
+            setItems([]);
+          }
+        }}
+        placeholder={placeholder}
+        className="w-full bg-transparent text-sm text-slate-900 outline-none"
+      />
+      {focused && items.length > 0 && (
+        <div className="absolute top-full right-0 left-0 z-30 mt-1 max-h-48 overflow-y-auto rounded-lg border border-slate-200 bg-white py-1 shadow-lg">
+          {items.map((c, idx) => (
+            <button
+              key={c.email}
+              type="button"
+              onMouseDown={(e) => {
+                e.preventDefault();
+                applySuggestion(c);
+              }}
+              className={`flex w-full cursor-pointer items-center justify-between px-3 py-1.5 text-left text-xs transition ${
+                idx === activeIdx
+                  ? "bg-blue-50 text-blue-800"
+                  : "text-slate-700 hover:bg-slate-50"
+              }`}
+            >
+              <span className="truncate font-medium">{c.name}</span>
+              <span className="ml-2 shrink-0 text-[11px] text-slate-400">
+                {c.email}
+              </span>
+            </button>
+          ))}
+        </div>
+      )}
+    </div>
+  );
 }
 
 function splitAddresses(raw: string): string[] {
@@ -82,6 +190,7 @@ export default function ComposeModal({
   draft,
   autoLoadRemoteImages,
   mailSignature,
+  accountSignatures,
   onClose,
   onSent,
   onDraftChanged,
@@ -105,6 +214,42 @@ export default function ComposeModal({
   const quoteIframeRef = useRef<HTMLIFrameElement>(null);
   const accountsRef = useRef<Account[]>(accounts);
   accountsRef.current = accounts;
+  const savedSnapshotRef = useRef("");
+
+  const buildSnapshot = (
+    curTo: string,
+    curCc: string,
+    curBcc: string,
+    curSubject: string,
+    curPlain: string,
+    curAtts: string[]
+  ) =>
+    JSON.stringify([
+      curTo.trim(),
+      curCc.trim(),
+      curBcc.trim(),
+      curSubject.trim(),
+      curPlain.trim(),
+      curAtts,
+    ]);
+
+  const handleRequestClose = () => {
+    if (sending) return;
+    const curPlain = editorRef.current?.innerText ?? "";
+    const curSnap = buildSnapshot(to, cc, bcc, subject, curPlain, attachments);
+    const hasContent =
+      Boolean(to.trim() || cc.trim() || bcc.trim() || subject.trim() || curPlain.trim() || attachments.length > 0);
+    if (hasContent && curSnap !== savedSnapshotRef.current) {
+      if (
+        !window.confirm(
+          "当前邮件有尚未保存的修改，确定放弃并关闭吗？（如需保留请点「取消」后点击左下角「存草稿」）"
+        )
+      ) {
+        return;
+      }
+    }
+    onClose();
+  };
 
   // 仅在打开弹窗或切换草稿时初始化表单，绝不因后台新邮件刷新 accounts 数组而清空正在编写的内容
   useEffect(() => {
@@ -123,6 +268,7 @@ export default function ComposeModal({
     setQuoteHeight(320);
     setDraftNotice(null);
     setErrorMsg(null);
+    let initialPlainText = draft?.initialText ?? "";
     if (editorRef.current) {
       if (draft?.initialHtml) {
         editorRef.current.innerHTML = DOMPurify.sanitize(draft.initialHtml, {
@@ -130,13 +276,16 @@ export default function ComposeModal({
           ADD_ATTR: ["target", "style", "align", "color", "face", "size"],
           FORBID_TAGS: ["script", "iframe", "object", "embed", "form"],
         });
+        initialPlainText = editorRef.current.innerText ?? "";
       } else {
         const baseText = draft?.initialText ?? "";
-        const sig = mailSignature.trim();
+        const perAccSig = accountSignatures?.[defaultAcc]?.trim();
+        const sig = perAccSig || mailSignature.trim();
         if (sig && !draft?.draftId) {
-          editorRef.current.innerText = baseText
+          initialPlainText = baseText
             ? `${baseText}\n\n--\n${sig}`
             : `\n\n--\n${sig}`;
+          editorRef.current.innerText = initialPlainText;
         } else {
           editorRef.current.innerText = baseText;
         }
@@ -145,7 +294,6 @@ export default function ComposeModal({
         const el = editorRef.current;
         if (!el) return;
         el.focus();
-        // 把光标放到编辑器最开头，方便用户在签名前直接输入正文
         const sel = window.getSelection();
         if (sel) {
           const range = document.createRange();
@@ -156,16 +304,24 @@ export default function ComposeModal({
         }
       }, 0);
     }
-  }, [open, draft, mailSignature]);
+    savedSnapshotRef.current = buildSnapshot(
+      draft?.to ?? "",
+      draft?.cc ?? "",
+      draft?.bcc ?? "",
+      draft?.subject ?? "",
+      initialPlainText,
+      draft?.initialAttachments ?? []
+    );
+  }, [open, draft, mailSignature, accountSignatures]);
 
   useEffect(() => {
     if (!open) return;
     const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === "Escape" && !sending) onClose();
+      if (e.key === "Escape" && !sending) handleRequestClose();
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [open, sending, onClose]);
+  });
 
   // 保留原始邮件完整样式（含 <style> 与内嵌图片），远程图片加载遵循全局隐私设置
   const quotedRendered = useMemo(() => {
@@ -224,6 +380,14 @@ export default function ComposeModal({
         referencesHeader: draft?.references ?? null,
       });
       setActiveDraftId(saved.id);
+      savedSnapshotRef.current = buildSnapshot(
+        to,
+        cc,
+        bcc,
+        subject,
+        editorRef.current?.innerText ?? "",
+        attachments
+      );
       setDraftNotice("草稿已保存到本地草稿箱");
       onDraftChanged?.();
     } catch (err) {
@@ -351,7 +515,7 @@ export default function ComposeModal({
           </h2>
           <button
             type="button"
-            onClick={onClose}
+            onClick={handleRequestClose}
             disabled={sending}
             aria-label="关闭写信窗口"
             className="cursor-pointer rounded-md p-1.5 text-slate-500 transition hover:bg-slate-100 hover:text-slate-800"
@@ -390,13 +554,11 @@ export default function ComposeModal({
             >
               收件人
             </label>
-            <input
+            <AddressAutocompleteInput
               id="compose-to"
-              type="text"
               value={to}
-              onChange={(e) => setTo(e.target.value)}
-              placeholder="输入邮箱地址，多个地址用逗号分隔"
-              className="flex-1 bg-transparent text-sm text-slate-900 outline-none"
+              onChange={setTo}
+              placeholder="输入邮箱地址或联系人姓名，多个地址用逗号分隔"
             />
             <div className="flex items-center gap-2.5">
               {!showCc && (
@@ -428,13 +590,11 @@ export default function ComposeModal({
               >
                 抄送
               </label>
-              <input
+              <AddressAutocompleteInput
                 id="compose-cc"
-                type="text"
                 value={cc}
-                onChange={(e) => setCc(e.target.value)}
-                placeholder="输入抄送邮箱，多个地址用逗号分隔"
-                className="flex-1 bg-transparent text-sm text-slate-900 outline-none"
+                onChange={setCc}
+                placeholder="输入抄送邮箱或联系人姓名，多个地址用逗号分隔"
               />
             </div>
           )}
@@ -447,13 +607,11 @@ export default function ComposeModal({
               >
                 密送
               </label>
-              <input
+              <AddressAutocompleteInput
                 id="compose-bcc"
-                type="text"
                 value={bcc}
-                onChange={(e) => setBcc(e.target.value)}
-                placeholder="输入密送邮箱，收件人之间互不可见"
-                className="flex-1 bg-transparent text-sm text-slate-900 outline-none"
+                onChange={setBcc}
+                placeholder="输入密送邮箱或联系人姓名，收件人之间互不可见"
               />
             </div>
           )}
@@ -598,7 +756,7 @@ export default function ComposeModal({
           <div className="flex items-center gap-2">
             <button
               type="button"
-              onClick={onClose}
+              onClick={handleRequestClose}
               disabled={sending}
               className="cursor-pointer rounded-lg px-4 py-2 text-sm font-medium text-slate-600 transition hover:bg-slate-100 disabled:opacity-60"
             >

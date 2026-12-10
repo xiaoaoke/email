@@ -318,6 +318,22 @@ export const batchMoveMessages = (
   targetFolderId: number
 ) => invoke<number>("batch_move_messages", { messageIds, targetFolderId });
 
+export interface ContactSuggestion {
+  name: string;
+  email: string;
+  count: number;
+}
+
+export interface CacheStats {
+  totalBytes: number;
+  fileCount: number;
+}
+
+export interface AppPreferences {
+  autostart: boolean;
+  notifyPopupEnabled: boolean;
+}
+
 export const saveDraft = (input: SaveDraftInput) =>
   invoke<LocalDraft>("save_draft", { input });
 
@@ -325,6 +341,25 @@ export const listDrafts = () => invoke<LocalDraft[]>("list_drafts");
 
 export const deleteDraft = (draftId: string) =>
   invoke<void>("delete_draft", { draftId });
+
+export const reauthorizeOAuthAccount = (accountId: string) =>
+  invoke<string>("reauthorize_oauth_account", { accountId });
+
+export const listContacts = (query?: string, limit = 12) =>
+  invoke<ContactSuggestion[]>("list_contacts", {
+    query: query ?? null,
+    limit,
+  });
+
+export const getCacheStats = () => invoke<CacheStats>("get_cache_stats");
+
+export const clearLocalCache = () => invoke<CacheStats>("clear_local_cache");
+
+export const getAppPreferences = () =>
+  invoke<AppPreferences>("get_app_preferences");
+
+export const saveAppPreferences = (prefs: AppPreferences) =>
+  invoke<void>("save_app_preferences", { prefs });
 
 export const openAttachment = (attachmentId: number) =>
   invoke<void>("open_attachment", { attachmentId });

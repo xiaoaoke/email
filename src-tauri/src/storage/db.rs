@@ -105,6 +105,14 @@ pub struct AttachmentListItem {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct ContactSuggestion {
+    pub name: String,
+    pub email: String,
+    pub count: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct ThreadItem {
     pub id: i64,
     pub subject: String,
@@ -1714,6 +1722,49 @@ impl Database {
     pub fn delete_draft(&self, id: &str) -> Result<(), rusqlite::Error> {
         let conn = self.conn.lock().expect("数据库锁异常");
         conn.execute("DELETE FROM local_drafts WHERE id = ?1", params![id])?;
+        Ok(())
+    }
+
+    /// 从本地历史邮件聚合高频联系人（用于写信自动补全）
+    pub fn list_contacts(
+        &self,
+        query: &str,
+        limit: i64,
+    ) -> Result<Vec<ContactSuggestion>, rusqlite::Error> {
+        let conn = self.conn.lock().expect("数据库锁异常");
+        let q = query.trim().to_lowercase();
+        let pattern = format!("%{q}%");
+        let mut stmt = conn.prepare(
+            "SELECT
+                COALESCE(NULLIF(MAX(from_name), ''), from_addr) AS display_name,
+                LOWER(TRIM(from_addr)) AS email_norm,
+                COUNT(*) AS cnt
+             FROM messages
+             WHERE TRIM(from_addr) != ''
+               AND (?1 = '' OR LOWER(from_addr) LIKE ?2 OR LOWER(from_name) LIKE ?2)
+             GROUP BY email_norm
+             ORDER BY cnt DESC, MAX(date_ts) DESC
+             LIMIT ?3",
+        )?;
+        let rows = stmt
+            .query_map(params![q, pattern, limit], |row| {
+                Ok(ContactSuggestion {
+                    name: row.get(0)?,
+                    email: row.get(1)?,
+                    count: row.get(2)?,
+                })
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
+    /// 清理本地正文与附件缓存记录（保留账号、文件夹与邮件列表索引）
+    pub fn clear_body_cache_records(&self) -> Result<(), rusqlite::Error> {
+        let mut conn = self.conn.lock().expect("数据库锁异常");
+        let tx = conn.transaction()?;
+        tx.execute("DELETE FROM attachments", [])?;
+        tx.execute("UPDATE messages SET body_fetched = 0, eml_path = NULL", [])?;
+        tx.commit()?;
         Ok(())
     }
 }

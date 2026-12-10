@@ -32,6 +32,7 @@ import {
 } from "lucide-react";
 import {
   batchDeleteMessages,
+  batchMoveMessages,
   batchSetSeen,
   deleteAccount,
   deleteDraft,
@@ -156,7 +157,27 @@ export default function App() {
   const notifyAudioRef = useRef<HTMLAudioElement | null>(null);
   const lastSoundTsRef = useRef<number>(0);
 
+  const [notifySoundEnabled, setNotifySoundEnabled] = useState<boolean>(() => {
+    try {
+      return localStorage.getItem("hubmail_notify_sound") !== "false";
+    } catch {
+      return true;
+    }
+  });
+  const notifySoundEnabledRef = useRef(notifySoundEnabled);
+  notifySoundEnabledRef.current = notifySoundEnabled;
+
+  const handleChangeNotifySoundEnabled = (next: boolean) => {
+    setNotifySoundEnabled(next);
+    try {
+      localStorage.setItem("hubmail_notify_sound", String(next));
+    } catch {
+      // 忽略存储异常
+    }
+  };
+
   const playNotifySound = useCallback(() => {
+    if (!notifySoundEnabledRef.current) return;
     const now = Date.now();
     if (now - lastSoundTsRef.current < 1500) return;
     lastSoundTsRef.current = now;
@@ -194,6 +215,21 @@ export default function App() {
       return "";
     }
   });
+  const [accountSignatures, setAccountSignatures] = useState<
+    Record<string, string>
+  >(() => {
+    try {
+      const raw = localStorage.getItem("hubmail_account_signatures");
+      return raw ? (JSON.parse(raw) as Record<string, string>) : {};
+    } catch {
+      return {};
+    }
+  });
+  const [contextMenu, setContextMenu] = useState<{
+    x: number;
+    y: number;
+    msg: MessageSummary;
+  } | null>(null);
   const detailRequestSeqRef = useRef(0);
   const listRequestSeqRef = useRef(0);
 
@@ -210,6 +246,15 @@ export default function App() {
     setMailSignature(next);
     try {
       localStorage.setItem("hubmail_mail_signature", next);
+    } catch {
+      // 忽略存储异常
+    }
+  };
+
+  const handleChangeAccountSignatures = (next: Record<string, string>) => {
+    setAccountSignatures(next);
+    try {
+      localStorage.setItem("hubmail_account_signatures", JSON.stringify(next));
     } catch {
       // 忽略存储异常
     }
@@ -969,6 +1014,33 @@ export default function App() {
     }
   };
 
+  const handleBatchMove = async (targetFolderId: number) => {
+    const visible = new Set(displayedMessages.map((m) => m.id));
+    const ids = Array.from(selectedIds).filter((id) => visible.has(id));
+    if (ids.length === 0 || !targetFolderId) return;
+    setBatchBusy(true);
+    try {
+      await batchMoveMessages(ids, targetFolderId);
+      const idSet = new Set(ids);
+      setMessages((prev) => prev.filter((m) => !idSet.has(m.id)));
+      if (selectedId && idSet.has(selectedId)) {
+        setSelectedId(null);
+        setDetail(null);
+        setThreadItems([]);
+      }
+      await refreshSidebar();
+      const targetName =
+        folders.find((f) => f.id === targetFolderId)?.name ?? "目标文件夹";
+      showToast(`已将 ${ids.length} 封邮件移动到「${targetName}」`);
+      setSelectedIds(new Set());
+      setMultiSelectMode(false);
+    } catch (err) {
+      showToast(`批量移动失败：${String(err)}`);
+    } finally {
+      setBatchBusy(false);
+    }
+  };
+
   const handleBatchDelete = async () => {
     const visible = new Set(displayedMessages.map((m) => m.id));
     const ids = Array.from(selectedIds).filter((id) => visible.has(id));
@@ -1106,6 +1178,76 @@ export default function App() {
     }
     return map;
   }, [folders]);
+
+  // 点击外部或按 Esc 收起右键菜单
+  useEffect(() => {
+    if (!contextMenu) return;
+    const close = () => setContextMenu(null);
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") setContextMenu(null);
+    };
+    window.addEventListener("click", close);
+    window.addEventListener("keydown", onKey);
+    return () => {
+      window.removeEventListener("click", close);
+      window.removeEventListener("keydown", onKey);
+    };
+  }, [contextMenu]);
+
+  // 常用键盘快捷键：↑/↓ 切换邮件、Delete 删信、R 回复、C 写新邮件
+  useEffect(() => {
+    const onShortcut = (e: KeyboardEvent) => {
+      if (addOpen || settingsOpen || composeOpen) return;
+      const target = e.target as HTMLElement | null;
+      if (
+        target &&
+        (target.tagName === "INPUT" ||
+          target.tagName === "TEXTAREA" ||
+          target.tagName === "SELECT" ||
+          target.isContentEditable)
+      ) {
+        return;
+      }
+      if (e.ctrlKey || e.metaKey || e.altKey) return;
+
+      if (
+        (e.key === "ArrowDown" || e.key === "ArrowUp") &&
+        displayedMessages.length > 0 &&
+        view.scope !== "attachments" &&
+        view.scope !== "drafts"
+      ) {
+        e.preventDefault();
+        const curIdx = displayedMessages.findIndex((m) => m.id === selectedId);
+        const nextIdx =
+          e.key === "ArrowDown"
+            ? curIdx < 0
+              ? 0
+              : Math.min(curIdx + 1, displayedMessages.length - 1)
+            : curIdx <= 0
+              ? 0
+              : curIdx - 1;
+        const targetMsg = displayedMessages[nextIdx];
+        if (targetMsg && targetMsg.id !== selectedId) {
+          void loadMessageById(targetMsg.id, true);
+        }
+      } else if (e.key === "Delete" && selectedId && detail?.id === selectedId) {
+        e.preventDefault();
+        void handleDeleteMessage(selectedId);
+      } else if (
+        (e.key === "r" || e.key === "R") &&
+        detail &&
+        detail.id === selectedId
+      ) {
+        e.preventDefault();
+        handleReply(detail, false);
+      } else if (e.key === "c" || e.key === "C") {
+        e.preventDefault();
+        handleOpenComposeNew();
+      }
+    };
+    window.addEventListener("keydown", onShortcut);
+    return () => window.removeEventListener("keydown", onShortcut);
+  });
 
   const activeDetailAccountFolders = useMemo(() => {
     if (!detail) return [];
@@ -1598,6 +1740,27 @@ export default function App() {
                     <Trash2 className="h-3.5 w-3.5" />
                     删除
                   </button>
+                  {view.scope === "folder" && (
+                    <select
+                      aria-label="批量移动到文件夹"
+                      disabled={batchBusy || selectedIds.size === 0}
+                      value=""
+                      onChange={(e) => {
+                        const fid = Number(e.target.value);
+                        if (fid > 0) void handleBatchMove(fid);
+                      }}
+                      className="max-w-22 cursor-pointer rounded border border-blue-200 bg-white px-1 py-0.5 text-[11px] text-slate-700 outline-none disabled:opacity-40"
+                    >
+                      <option value="">移动到...</option>
+                      {(foldersByAccount.get(view.accountId) ?? [])
+                        .filter((f) => f.id !== view.folderId)
+                        .map((f) => (
+                          <option key={f.id} value={f.id}>
+                            {f.name}
+                          </option>
+                        ))}
+                    </select>
+                  )}
                 </div>
               </div>
             )}
@@ -1813,6 +1976,14 @@ export default function App() {
                           void loadMessageById(msg.id, true);
                         }
                       }}
+                      onContextMenu={(e) => {
+                        e.preventDefault();
+                        setContextMenu({
+                          x: Math.min(e.clientX, window.innerWidth - 170),
+                          y: Math.min(e.clientY, window.innerHeight - 160),
+                          msg,
+                        });
+                      }}
                       className={`flex h-full w-full cursor-pointer items-center gap-2.5 border-b border-slate-100 px-4 py-2.5 text-left transition ${
                         isChecked
                           ? "bg-blue-50"
@@ -1974,13 +2145,65 @@ export default function App() {
         }}
       />
 
+      {/* 邮件列表右键菜单 */}
+      {contextMenu && (
+        <div
+          style={{ left: `${contextMenu.x}px`, top: `${contextMenu.y}px` }}
+          className="fixed z-50 w-40 rounded-lg border border-slate-200 bg-white py-1 text-xs shadow-xl"
+          role="menu"
+        >
+          <button
+            type="button"
+            onClick={() => {
+              void handleToggleSeen(contextMenu.msg.id, !contextMenu.msg.isSeen);
+              setContextMenu(null);
+            }}
+            className="flex w-full cursor-pointer items-center gap-2 px-3 py-1.5 text-left text-slate-700 hover:bg-slate-100"
+          >
+            <MailOpen className="h-3.5 w-3.5 text-slate-500" />
+            {contextMenu.msg.isSeen ? "标为未读" : "标为已读"}
+          </button>
+          <button
+            type="button"
+            onClick={() => {
+              void handleToggleFlagged(
+                contextMenu.msg.id,
+                !contextMenu.msg.isFlagged
+              );
+              setContextMenu(null);
+            }}
+            className="flex w-full cursor-pointer items-center gap-2 px-3 py-1.5 text-left text-slate-700 hover:bg-slate-100"
+          >
+            <Star className="h-3.5 w-3.5 text-amber-500" />
+            {contextMenu.msg.isFlagged ? "取消星标" : "添加星标"}
+          </button>
+          <div className="my-1 border-t border-slate-100" />
+          <button
+            type="button"
+            onClick={() => {
+              void handleDeleteMessage(contextMenu.msg.id);
+              setContextMenu(null);
+            }}
+            className="flex w-full cursor-pointer items-center gap-2 px-3 py-1.5 text-left text-rose-600 hover:bg-rose-50"
+          >
+            <Trash2 className="h-3.5 w-3.5" />
+            删除邮件
+          </button>
+        </div>
+      )}
+
       {/* 网络代理、OAuth2 与签名设置弹窗 */}
       <SettingsModal
         open={settingsOpen}
+        accounts={accounts}
         autoLoadRemoteImages={autoLoadRemoteImages}
         onChangeAutoLoadRemoteImages={handleChangeAutoLoadRemoteImages}
+        notifySoundEnabled={notifySoundEnabled}
+        onChangeNotifySoundEnabled={handleChangeNotifySoundEnabled}
         mailSignature={mailSignature}
         onChangeMailSignature={handleChangeMailSignature}
+        accountSignatures={accountSignatures}
+        onChangeAccountSignatures={handleChangeAccountSignatures}
         onClose={() => setSettingsOpen(false)}
         onSaved={(msg) => showToast(msg)}
       />
@@ -1992,6 +2215,7 @@ export default function App() {
         draft={composeDraft}
         autoLoadRemoteImages={autoLoadRemoteImages}
         mailSignature={mailSignature}
+        accountSignatures={accountSignatures}
         onClose={() => setComposeOpen(false)}
         onDraftChanged={() => void refreshDrafts()}
         onSent={(msg, sentAccountId) => {

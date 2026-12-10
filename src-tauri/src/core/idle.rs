@@ -84,17 +84,28 @@ fn emit_and_notify(
         latest_subject: latest_subject.clone(),
     };
 
-    // 1. 弹出独立置顶右下角桌面提醒窗口（不受未安装 AUMID 与系统勿扰限制，托盘隐藏时 100% 必弹）
-    crate::show_mail_popup(app, &payload);
+    let popup_enabled = app
+        .state::<AppState>()
+        .db
+        .get_setting("notify_popup_enabled")
+        .ok()
+        .flatten()
+        .map(|v| v != "false")
+        .unwrap_or(true);
 
-    // 2. 同时尝试发送 Windows 原生通知作为补充
-    let title = format!("收到新邮件 · {account_name}");
-    let body = match (&latest_from, &latest_subject) {
-        (Some(from), Some(subj)) if new_messages == 1 => format!("{from}：{subj}"),
-        (Some(from), Some(subj)) => format!("{from}：{subj}（共 {new_messages} 封新邮件）"),
-        _ => format!("您有 {new_messages} 封新邮件"),
-    };
-    let _ = app.notification().builder().title(&title).body(&body).show();
+    if popup_enabled {
+        // 1. 弹出独立置顶右下角桌面提醒窗口（不受未安装 AUMID 与系统勿扰限制，托盘隐藏时 100% 必弹）
+        crate::show_mail_popup(app, &payload);
+
+        // 2. 同时尝试发送 Windows 原生通知作为补充
+        let title = format!("收到新邮件 · {account_name}");
+        let body = match (&latest_from, &latest_subject) {
+            (Some(from), Some(subj)) if new_messages == 1 => format!("{from}：{subj}"),
+            (Some(from), Some(subj)) => format!("{from}：{subj}（共 {new_messages} 封新邮件）"),
+            _ => format!("您有 {new_messages} 封新邮件"),
+        };
+        let _ = app.notification().builder().title(&title).body(&body).show();
+    }
 
     // 3. 推送主窗口前端事件（刷新列表 + 播放 tixing.mp3）
     let _ = app.emit("mail-updated", payload);
