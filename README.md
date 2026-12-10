@@ -1,0 +1,121 @@
+# 聚邮 HubMail
+
+> 轻量、高性能、注重隐私的跨平台 PC 桌面端多账号邮箱管理工具（纯本地直连模式）。
+
+基于 **Tauri 2.0 + Rust + React + TypeScript + SQLite** 构建，安装包仅 **~5.8 MB**，零云端服务器中转，所有邮箱凭据均加密存储于操作系统凭据库，适合日常高频多账号办公与个人隐私收发。
+
+---
+
+## 核心特性
+
+- **多账号一站式聚合**
+  - 支持无限接入多个邮箱账号，「所有收件箱」按时间统一聚合展示。
+  - 左侧账号列表支持 **折叠/展开**、**双击自定义显示名称**、**按住拖拽自由排序**（本地持久化）。
+- **国内外主流邮箱自动发现**
+  - **国内邮箱**：QQ / Foxmail、网易 163 / 126 / Yeah（内置 RFC 2971 IMAP `ID` 命令兼容）、腾讯企业邮、阿里企业邮。
+  - **海外邮箱**：Google Gmail（支持应用专用密码与 OAuth2）、Microsoft Outlook / Hotmail / Live（OAuth2 PKCE + `XOAUTH2`）、Apple iCloud、Yahoo Mail。
+  - **通用邮箱**：支持任意自定义 IMAP / SMTP 服务器与端口。
+- **秒级即时收信与系统托盘驻留**
+  - Rust 后台原生 IMAP `IDLE` 长连接 + 10 秒增量检测，新邮件到达极速同步。
+  - 点击右上角关闭按钮自动隐藏至 **系统托盘** 后台驻留，单击托盘图标一键恢复窗口。
+  - 来信时触发 **右下角独立置顶品牌弹窗**（自动识别网易 / QQ / 阿里 / Gmail / Outlook 品牌图标）并播放提示音。
+- **高性能本地存储与全文检索**
+  - SQLite（WAL 模式）存邮件元数据与同步游标，原始 `.eml` 与附件本地落盘缓存。
+  - 列表页增量同步邮件头（`BODY.PEEK` 不误改已读状态），点开邮件按需加载正文，支持向上/向下加载更早历史邮件。
+  - 内置 **SQLite FTS5** 中英文全文搜索（快捷键 `Ctrl+K`），支持往来邮件会话聚合（Threading）与「全部附件」聚合中心。
+- **安全阅读与富媒体写信**
+  - 邮件正文通过 `DOMPurify` + 沙箱 `iframe` 隔离渲染，严格禁用脚本执行，完整保留原始 HTML 邮件样式，外链统一交由系统默认浏览器打开。
+  - 写信支持 **富媒体编辑器**（撤销/重做、字体字号、文字/高亮色、对齐、列表、引用、分割线、表格、超链接、粘贴/拖拽图片自动压缩、多附件上传），回复/转发完整保留原始邮件排版样式。
+- **内置本地网络代理**
+  - 支持在设置中开启本地 **HTTP / SOCKS5 代理**（如 `http://127.0.0.1:7890` / `socks5://127.0.0.1:7891`），方便国内网络环境下流畅连接 Gmail / Outlook。
+
+---
+
+## 支持的邮箱与登录方式
+
+| 邮箱类型 | IMAP 服务器 | SMTP 服务器 | 推荐登录方式 |
+| :--- | :--- | :--- | :--- |
+| **QQ / Foxmail** | `imap.qq.com:993` | `smtp.qq.com:465` | 邮箱授权码 |
+| **网易 163 / 126 / Yeah** | `imap.163.com:993` 等 | `smtp.163.com:465` 等 | 开启 IMAP 服务 + 客户端授权密码 |
+| **腾讯企业邮** | `imap.exmail.qq.com:993` | `smtp.exmail.qq.com:465` | 客户端专用密码 |
+| **阿里企业邮 / 阿里云** | `imap.qiye.aliyun.com:993` | `smtp.qiye.aliyun.com:465` | 客户端授权码 |
+| **Google Gmail** | `imap.gmail.com:993` | `smtp.gmail.com:465` | 应用专用密码（推荐）或 OAuth2 |
+| **Outlook / Hotmail / Live** | `outlook.office365.com:993` | `smtp-mail.outlook.com:587` | 浏览器 OAuth2（XOAUTH2） |
+| **Apple iCloud** | `imap.mail.me.com:993` | `smtp.mail.me.com:587` | App 专用密码 |
+| **Yahoo Mail** | `imap.mail.yahoo.com:993` | `smtp.mail.yahoo.com:465` | App Password |
+| **自定义邮局** | 手动填写 | 手动填写 | 密码 / 授权码 |
+
+---
+
+## 技术栈
+
+- **桌面框架**：Tauri 2.0（Windows WebView2 / 原生系统托盘 / 原生文件对话框）
+- **核心引擎（Rust）**：`tokio`、`async-imap`、`lettre`、`mail-parser`、`tokio-rustls`、`reqwest`、`rusqlite`（bundled + FTS5）、`keyring`
+- **前端界面**：React 19 + TypeScript + Vite 6 + Tailwind CSS v4 + `@tanstack/react-virtual` + `DOMPurify` + `lucide-react`
+
+---
+
+## 项目目录结构
+
+```text
+email/
+├── DESIGN.md                  # 架构与分阶段设计文档
+├── public/                    # 静态资源（矢量 Logo、新邮件提示音）
+├── src/                       # React + TypeScript 前端源码
+│   ├── api/client.ts          # Tauri IPC 强类型封装
+│   ├── components/
+│   │   ├── AddAccountModal.tsx    # 添加账号弹窗（自动发现 / OAuth2 / 授权码）
+│   │   ├── ComposeModal.tsx       # 写信 / 回复 / 转发弹窗（保留原样式引用）
+│   │   ├── MailReader.tsx         # 安全沙箱阅读器、会话时间线与附件交互
+│   │   ├── NotifyPopup.tsx        # 右下角独立置顶新邮件品牌弹窗
+│   │   ├── RichTextEditor.tsx     # 富媒体正文编辑器
+│   │   └── SettingsModal.tsx      # 本地代理与 OAuth2 Client ID 设置
+│   └── utils/mailHtml.ts      # HTML 安全清洗与样式保留
+└── src-tauri/                 # Tauri 2.0 + Rust 后端源码
+    ├── tauri.conf.json        # 窗口、图标与中文安装包配置
+    └── src/
+        ├── lib.rs             # Tauri 入口、系统托盘、独立提醒弹窗与命令注册
+        ├── commands/mod.rs    # IPC 命令实现
+        ├── core/
+        │   ├── providers.rs   # 国内外主流邮箱预设与自动发现
+        │   ├── keyring.rs     # 系统凭据管理器加密读写
+        │   ├── proxy.rs       # HTTP CONNECT / SOCKS5 代理隧道
+        │   ├── oauth.rs       # OAuth2.0 PKCE 浏览器授权与令牌自动刷新
+        │   ├── imap.rs        # IMAP 增量同步、XOAUTH2、正文按需下载、状态同步
+        │   ├── idle.rs        # 后台实时推送长连接管理器
+        │   ├── smtp.rs        # SMTP 异步发信（支持多附件与 XOAUTH2）
+        │   └── mime.rs        # MIME 容错解析、乱码处理与 cid 内嵌图替换
+        └── storage/db.rs      # SQLite WAL 模式、Schema 迁移与 FTS5 索引
+```
+
+---
+
+## 本地开发与打包
+
+### 环境要求
+- Node.js 20+
+- Rust 工具链（`stable-x86_64-pc-windows-msvc`）
+- Windows：Visual Studio C++ Build Tools（MSVC + Windows SDK）与 WebView2 Runtime
+
+### 启动开发调试
+```powershell
+npm install
+npm run tauri dev
+```
+
+### 构建生产安装包（Windows 中文安装向导）
+```powershell
+npm run tauri build
+```
+打包产物位于：
+- NSIS 中文安装向导：`src-tauri/target/release/bundle/nsis/HubMail_0.1.0_x64-setup.exe`
+- MSI 中文安装包：`src-tauri/target/release/bundle/msi/HubMail_0.1.0_x64_zh-CN.msi`
+- 独立绿色可执行文件：`src-tauri/target/release/email-client.exe`
+
+---
+
+## 隐私与安全说明
+
+1. **纯本地直连**：所有邮件收发仅在你的设备与目标邮件服务商服务器之间直连完成，不经过任何第三方中转服务器。
+2. **凭据零明文落库**：邮箱密码、授权码与 OAuth2 Refresh Token 全部通过 `keyring` 加密存入 **Windows 凭据管理器（Credential Manager）**，本地 SQLite 数据库仅保存非敏感元数据。
+3. **打包数据隔离**：构建生成的安装包与可执行文件仅包含程序代码与静态资源，绝不包含开发者本机的任何账号、凭据或邮件缓存（本地数据位于 `%APPDATA%\com.local.emailclient`）。
