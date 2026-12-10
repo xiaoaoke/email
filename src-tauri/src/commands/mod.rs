@@ -1,9 +1,10 @@
 use crate::core::{imap, keyring, mime, oauth, providers, proxy, smtp};
 use crate::storage::db::{
-    Account, AttachmentListItem, Folder, MessageDetail, MessageSummary, ThreadItem,
+    Account, AttachmentListItem, Folder, LocalDraft, MessageDetail, MessageSummary, ThreadItem,
 };
 use crate::AppState;
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::time::{SystemTime, UNIX_EPOCH};
 use tauri::{AppHandle, Manager, State};
@@ -43,16 +44,51 @@ pub struct SyncSummary {
 
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct UpdateAccountInput {
+    pub account_id: String,
+    pub display_name: String,
+    pub imap_host: String,
+    pub imap_port: u16,
+    pub smtp_host: String,
+    pub smtp_port: u16,
+    pub use_ssl: bool,
+    pub password: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct SendEmailInput {
     pub account_id: String,
     pub to: Vec<String>,
     pub cc: Vec<String>,
+    #[serde(default)]
+    pub bcc: Vec<String>,
     pub subject: String,
     pub text_plain: String,
     pub text_html: Option<String>,
     pub in_reply_to: Option<String>,
     pub references: Option<String>,
     pub attachment_paths: Vec<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SaveDraftInput {
+    pub id: Option<String>,
+    pub account_id: String,
+    pub mode: String,
+    pub to_text: String,
+    pub cc_text: String,
+    pub bcc_text: String,
+    pub subject: String,
+    pub body_html: String,
+    pub body_plain: String,
+    pub attachments: Vec<String>,
+    pub quoted_html: Option<String>,
+    pub quoted_plain: Option<String>,
+    pub quoted_meta_json: Option<String>,
+    pub in_reply_to: Option<String>,
+    pub references_header: Option<String>,
 }
 
 #[tauri::command]
@@ -227,6 +263,8 @@ pub async fn add_oauth_account(
                     let _ = state.db.commit_synced_headers(
                         &account_id,
                         folder.id,
+                        folder.uid_validity,
+                        folder.last_synced_uid,
                         sync_res.uid_validity,
                         sync_res.reset_folder,
                         sync_res.new_last_uid,
@@ -254,8 +292,8 @@ pub async fn add_account(
     let imap_host = input.imap_host.trim().to_string();
     let smtp_host = input.smtp_host.trim().to_string();
 
-    if email.is_empty() || imap_host.is_empty() || input.password.is_empty() {
-        return Err("请填写完整的邮箱地址、IMAP 服务器和授权码".to_string());
+    if email.is_empty() || imap_host.is_empty() || smtp_host.is_empty() || input.password.is_empty() {
+        return Err("请填写完整的邮箱地址、IMAP/SMTP 服务器和授权码".to_string());
     }
 
     let proxy_cfg = proxy::load_proxy_config(&state.db);
@@ -320,6 +358,8 @@ pub async fn add_account(
                     let _ = state.db.commit_synced_headers(
                         &account_id,
                         folder.id,
+                        folder.uid_validity,
+                        folder.last_synced_uid,
                         sync_res.uid_validity,
                         sync_res.reset_folder,
                         sync_res.new_last_uid,
@@ -369,6 +409,120 @@ pub fn rename_account(
 }
 
 #[tauri::command]
+pub async fn update_account(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    input: UpdateAccountInput,
+) -> Result<Account, String> {
+    let existing = state
+        .db
+        .get_account(&input.account_id)
+        .map_err(|e| format!("查询账号失败: {e}"))?
+        .ok_or_else(|| "账号不存在".to_string())?;
+
+    let imap_host = input.imap_host.trim().to_string();
+    let smtp_host = input.smtp_host.trim().to_string();
+    if imap_host.is_empty() || smtp_host.is_empty() {
+        return Err("请填写完整的 IMAP 和 SMTP 服务器地址".to_string());
+    }
+    if input.imap_port == 0 || input.smtp_port == 0 {
+        return Err("服务器端口号必须大于 0".to_string());
+    }
+
+    let display_name = if input.display_name.trim().is_empty() {
+        existing.email.clone()
+    } else {
+        input.display_name.trim().to_string()
+    };
+
+    let new_password = input
+        .password
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+
+    let host_changed = imap_host != existing.imap_host || input.imap_port != existing.imap_port;
+    let proxy_cfg = proxy::load_proxy_config(&state.db);
+
+    // 若更新了授权码或修改了 IMAP 服务器地址，先做连通性测试，避免把有效账号改坏
+    if let Some(ref pwd) = new_password {
+        if existing.auth_type == "oauth2" {
+            return Err("OAuth2 授权账号不支持直接修改密码，请通过重新授权更新令牌".to_string());
+        }
+        let mut session = imap::connect_and_login(
+            &imap_host,
+            input.imap_port,
+            &existing.email,
+            pwd,
+            "password",
+            Some(&proxy_cfg),
+        )
+        .await
+        .map_err(|e| format!("新授权码或服务器连接验证失败: {e:#}"))?;
+        let _ = session.logout().await;
+        keyring::save_password(&existing.id, pwd)
+            .map_err(|e| format!("更新系统凭据失败: {e:#}"))?;
+    } else if host_changed {
+        let cred = oauth::resolve_credential(&state.db, &existing, &proxy_cfg)
+            .await
+            .map_err(|e| format!("读取原凭据失败: {e:#}"))?;
+        let mut session = imap::connect_and_login(
+            &imap_host,
+            input.imap_port,
+            &existing.email,
+            &cred,
+            &existing.auth_type,
+            Some(&proxy_cfg),
+        )
+        .await
+        .map_err(|e| format!("新 IMAP 服务器连接验证失败: {e:#}"))?;
+        let _ = session.logout().await;
+    }
+
+    state
+        .db
+        .update_account(
+            &existing.id,
+            &display_name,
+            &imap_host,
+            input.imap_port,
+            &smtp_host,
+            input.smtp_port,
+            input.use_ssl,
+        )
+        .map_err(|e| format!("保存账号配置失败: {e}"))?;
+
+    // 若更换了 IMAP 主机，重置该账号同步代次与游标并清理旧缓存，避免与新服务器 UID 冲突
+    if imap_host != existing.imap_host {
+        let _ = state.db.reset_account_sync_state(&existing.id);
+        let account_cache = state.cache_dir.join(&existing.id);
+        if account_cache.exists() {
+            if let (Ok(base_canon), Ok(target_canon)) = (
+                std::fs::canonicalize(&state.cache_dir),
+                std::fs::canonicalize(&account_cache),
+            ) {
+                if target_canon.starts_with(&base_canon) && target_canon != base_canon {
+                    let _ = tokio::fs::remove_dir_all(&target_canon).await;
+                }
+            }
+        }
+    }
+
+    // 重启该账号的后台长连接，使新服务器或新凭据立即生效
+    state.idle_manager.stop_for_account(&existing.id);
+    state
+        .idle_manager
+        .start_for_account(app, existing.id.clone());
+
+    state
+        .db
+        .get_account(&existing.id)
+        .map_err(|e| format!("读取更新后账号失败: {e}"))?
+        .ok_or_else(|| "账号更新后不存在".to_string())
+}
+
+#[tauri::command]
 pub fn reorder_accounts(
     state: State<'_, AppState>,
     account_ids: Vec<String>,
@@ -384,15 +538,40 @@ pub async fn delete_account(
     state: State<'_, AppState>,
     account_id: String,
 ) -> Result<(), String> {
-    state.idle_manager.stop_for_account(&account_id);
-    state
+    let parsed_uuid = Uuid::parse_str(account_id.trim())
+        .map_err(|_| "非法的账号 ID 格式".to_string())?;
+    let safe_id = parsed_uuid.to_string();
+
+    state.idle_manager.stop_for_account(&safe_id);
+    let deleted = state
         .db
-        .delete_account(&account_id)
+        .delete_account(&safe_id)
         .map_err(|e| format!("删除账号失败: {e}"))?;
-    let _ = keyring::delete_password(&account_id);
-    let account_cache = state.cache_dir.join(&account_id);
+    if deleted == 0 {
+        return Err("账号不存在或已被删除".to_string());
+    }
+
+    let mut cleanup_errors = Vec::new();
+    if let Err(e) = keyring::delete_password(&safe_id) {
+        cleanup_errors.push(format!("清理系统凭据失败: {e:#}"));
+    }
+
+    let account_cache = state.cache_dir.join(&safe_id);
     if account_cache.exists() {
-        let _ = tokio::fs::remove_dir_all(&account_cache).await;
+        if let (Ok(base_canon), Ok(target_canon)) = (
+            std::fs::canonicalize(&state.cache_dir),
+            std::fs::canonicalize(&account_cache),
+        ) {
+            if target_canon.starts_with(&base_canon) && target_canon != base_canon {
+                if let Err(e) = tokio::fs::remove_dir_all(&target_canon).await {
+                    cleanup_errors.push(format!("清理本地缓存失败: {e}"));
+                }
+            }
+        }
+    }
+
+    if !cleanup_errors.is_empty() {
+        return Err(format!("账号已移除，但{}", cleanup_errors.join("；")));
     }
     Ok(())
 }
@@ -492,11 +671,19 @@ pub async fn sync_account(
         };
 
         for folder in target_folders {
-            match imap::sync_folder_headers(&mut session, &folder).await {
+            let lock = imap::folder_sync_lock(folder.id);
+            let _guard = lock.lock().await;
+            let fresh_folder = match state.db.get_folder(folder.id) {
+                Ok(Some(f)) => f,
+                _ => continue,
+            };
+            match imap::sync_folder_headers(&mut session, &fresh_folder).await {
                 Ok(sync_res) => {
                     if let Ok(count) = state.db.commit_synced_headers(
                         &account.id,
-                        folder.id,
+                        fresh_folder.id,
+                        fresh_folder.uid_validity,
+                        fresh_folder.last_synced_uid,
                         sync_res.uid_validity,
                         sync_res.reset_folder,
                         sync_res.new_last_uid,
@@ -508,24 +695,30 @@ pub async fn sync_account(
                     // 轻量同步最近已有邮件的已读/星标标志（保持多端状态一致）
                     if !sync_res.reset_folder {
                         if let Ok(Some((min_uid, max_uid, _))) =
-                            state.db.get_folder_uid_bounds(folder.id)
+                            state.db.get_folder_uid_bounds(fresh_folder.id)
                         {
                             let flag_min = max_uid.saturating_sub(120).max(min_uid);
                             if let Ok(flags) = imap::fetch_recent_flags(
                                 &mut session,
-                                &folder.remote_name,
+                                &fresh_folder.remote_name,
+                                sync_res.uid_validity,
                                 flag_min,
                                 max_uid,
                             )
                             .await
                             {
-                                let _ = state.db.sync_remote_flags(folder.id, &flags);
+                                let _ = state.db.sync_remote_flags(
+                                    fresh_folder.id,
+                                    flag_min,
+                                    max_uid,
+                                    &flags,
+                                );
                             }
                         }
                     }
                 }
                 Err(e) => {
-                    errors.push(format!("{} [{}]: {e:#}", account.email, folder.name));
+                    errors.push(format!("{} [{}]: {e:#}", account.email, fresh_folder.name));
                 }
             }
         }
@@ -592,6 +785,7 @@ pub async fn load_older_messages(
     let older_headers = imap::fetch_older_headers(
         &mut session,
         &folder.remote_name,
+        folder.uid_validity,
         min_uid,
         limit.unwrap_or(50),
     )
@@ -642,6 +836,7 @@ pub async fn get_message_detail(
         subject,
         from_name,
         from_addr,
+        reply_to,
         to_json,
         cc_json,
         date_ts,
@@ -667,13 +862,17 @@ pub async fn get_message_detail(
         .map_err(|e| format!("查询文件夹失败: {e}"))?
         .ok_or_else(|| "所属文件夹不存在".to_string())?;
 
+    // 缓存路径严格包含 uid_validity 代次，防止邮箱重建后命中旧 .eml 与旧附件
     let msg_cache_dir = state
         .cache_dir
         .join(&account_id)
-        .join(folder_id.to_string());
+        .join(folder_id.to_string())
+        .join(folder.uid_validity.to_string());
+    let expected_eml_path = msg_cache_dir.join(format!("{uid}.eml"));
     let eml_path = cached_eml
         .map(PathBuf::from)
-        .unwrap_or_else(|| msg_cache_dir.join(format!("{uid}.eml")));
+        .filter(|p| p.starts_with(&msg_cache_dir))
+        .unwrap_or(expected_eml_path);
 
     let proxy_cfg = proxy::load_proxy_config(&state.db);
     let downloaded_now = !eml_path.exists();
@@ -686,6 +885,7 @@ pub async fn get_message_detail(
             &credential,
             Some(&proxy_cfg),
             &folder.remote_name,
+            folder.uid_validity,
             uid,
             &eml_path,
         )
@@ -718,6 +918,7 @@ pub async fn get_message_detail(
         let _ = state.db.set_message_seen(message_id, true);
         if let Ok(credential) = oauth::resolve_credential(&state.db, &account, &proxy_cfg).await {
             let remote_folder = folder.remote_name.clone();
+            let uid_validity = folder.uid_validity;
             let acc_clone = account.clone();
             let proxy_clone = proxy_cfg.clone();
             tokio::spawn(async move {
@@ -726,6 +927,7 @@ pub async fn get_message_detail(
                     &credential,
                     Some(&proxy_clone),
                     &remote_folder,
+                    uid_validity,
                     uid,
                     "\\Seen",
                     true,
@@ -752,6 +954,7 @@ pub async fn get_message_detail(
         subject,
         from_name,
         from_addr,
+        reply_to,
         to,
         cc,
         date_ts,
@@ -793,6 +996,7 @@ pub async fn set_message_seen(
                     &credential,
                     Some(&proxy_cfg),
                     &folder.remote_name,
+                    folder.uid_validity,
                     uid,
                     "\\Seen",
                     is_seen,
@@ -834,6 +1038,7 @@ pub async fn set_message_flagged(
                     &credential,
                     Some(&proxy_cfg),
                     &folder.remote_name,
+                    folder.uid_validity,
                     uid,
                     "\\Flagged",
                     is_flagged,
@@ -864,6 +1069,7 @@ pub async fn send_email(
     let outgoing = smtp::OutgoingEmail {
         to: input.to,
         cc: input.cc,
+        bcc: input.bcc,
         subject: input.subject,
         text_plain: input.text_plain,
         text_html: input.text_html,
@@ -872,7 +1078,7 @@ pub async fn send_email(
         attachment_paths: input.attachment_paths,
     };
 
-    smtp::send_email(&account, &credential, &outgoing)
+    smtp::send_email(&account, &credential, &outgoing, Some(&proxy_cfg))
         .await
         .map_err(|e| format!("{e:#}"))?;
 
@@ -883,6 +1089,7 @@ pub async fn send_email(
 pub async fn delete_message(
     state: State<'_, AppState>,
     message_id: i64,
+    allow_permanent: Option<bool>,
 ) -> Result<(), String> {
     let meta = state
         .db
@@ -901,11 +1108,11 @@ pub async fn delete_message(
         .get_folder(folder_id)
         .map_err(|e| format!("查询文件夹失败: {e}"))?
         .ok_or_else(|| "所属文件夹不存在".to_string())?;
+    // 查询垃圾箱失败时直接中止，绝不静默降级为永久删除
     let trash_folder = state
         .db
         .find_folder_by_role(&account_id, "trash")
-        .ok()
-        .flatten()
+        .map_err(|e| format!("查询垃圾箱文件夹失败，已中止删除: {e}"))?
         .map(|f| f.remote_name);
 
     let proxy_cfg = proxy::load_proxy_config(&state.db);
@@ -918,11 +1125,13 @@ pub async fn delete_message(
         &credential,
         Some(&proxy_cfg),
         &folder.remote_name,
+        folder.uid_validity,
         uid,
         trash_folder.as_deref(),
+        allow_permanent.unwrap_or(false),
     )
     .await
-    .map_err(|e| format!("同步删除邮件失败: {e:#}"))?;
+    .map_err(|e| format!("{e:#}"))?;
 
     let _ = state.db.delete_message_local(message_id);
     Ok(())
@@ -974,6 +1183,7 @@ pub async fn move_message(
         &credential,
         Some(&proxy_cfg),
         &from_folder.remote_name,
+        from_folder.uid_validity,
         &to_folder.remote_name,
         uid,
     )
@@ -983,6 +1193,11 @@ pub async fn move_message(
     let _ = state.db.delete_message_local(message_id);
     Ok(())
 }
+
+const DANGEROUS_EXTENSIONS: &[&str] = &[
+    "exe", "msi", "bat", "cmd", "com", "scr", "ps1", "vbs", "vbe", "js", "jse", "wsf", "wsh",
+    "hta", "reg", "lnk", "pif", "dll", "cpl", "jar",
+];
 
 #[tauri::command]
 pub fn open_attachment(
@@ -996,12 +1211,25 @@ pub fn open_attachment(
         .map_err(|e| format!("查询附件失败: {e}"))?
         .ok_or_else(|| "附件记录不存在".to_string())?;
 
-    let path = att
+    let path_str = att
         .saved_path
         .ok_or_else(|| "附件尚未缓存到本地".to_string())?;
 
+    let ext = std::path::Path::new(&att.filename)
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|s| s.to_ascii_lowercase())
+        .unwrap_or_default();
+
+    if DANGEROUS_EXTENSIONS.contains(&ext.as_str()) {
+        return Err(format!(
+            "出于安全考虑，禁止直接运行可执行/脚本附件「{}」，请使用右侧「另存为」保存到本地并确认安全后再处理。",
+            att.filename
+        ));
+    }
+
     app.opener()
-        .open_path(&path, None::<&str>)
+        .open_path(&path_str, None::<&str>)
         .map_err(|e| format!("调用系统程序打开附件失败: {e}"))?;
     Ok(())
 }
@@ -1080,4 +1308,280 @@ pub fn dismiss_popup(app: AppHandle) {
     if let Some(popup) = app.get_webview_window("mail-popup") {
         let _ = popup.hide();
     }
+}
+
+#[tauri::command]
+pub async fn batch_set_seen(
+    state: State<'_, AppState>,
+    message_ids: Vec<i64>,
+    is_seen: bool,
+) -> Result<usize, String> {
+    if message_ids.is_empty() {
+        return Ok(0);
+    }
+    let metas = state
+        .db
+        .get_messages_meta(&message_ids)
+        .map_err(|e| format!("查询邮件失败: {e}"))?;
+    if metas.is_empty() {
+        return Ok(0);
+    }
+
+    let ids: Vec<i64> = metas.iter().map(|m| m.0).collect();
+    state
+        .db
+        .set_messages_seen(&ids, is_seen)
+        .map_err(|e| format!("批量更新已读状态失败: {e}"))?;
+
+    // 按 (account_id, folder_id) 分组，在后台异步批量同步到 IMAP 服务器
+    let mut grouped: HashMap<(String, i64), Vec<u32>> = HashMap::new();
+    for (_, aid, fid, uid) in metas {
+        grouped.entry((aid, fid)).or_default().push(uid);
+    }
+    let proxy_cfg = proxy::load_proxy_config(&state.db);
+    for ((aid, fid), uids) in grouped {
+        if let (Ok(Some(account)), Ok(Some(folder))) =
+            (state.db.get_account(&aid), state.db.get_folder(fid))
+        {
+            if let Ok(cred) = oauth::resolve_credential(&state.db, &account, &proxy_cfg).await {
+                let proxy_clone = proxy_cfg.clone();
+                tokio::spawn(async move {
+                    let _ = imap::update_remote_flags_batch(
+                        &account,
+                        &cred,
+                        Some(&proxy_clone),
+                        &folder.remote_name,
+                        folder.uid_validity,
+                        &uids,
+                        "\\Seen",
+                        is_seen,
+                    )
+                    .await;
+                });
+            }
+        }
+    }
+
+    Ok(ids.len())
+}
+
+#[tauri::command]
+pub async fn mark_all_seen(
+    state: State<'_, AppState>,
+    scope: String,
+    account_id: Option<String>,
+    folder_id: Option<i64>,
+) -> Result<usize, String> {
+    let unread = state
+        .db
+        .list_unread_for_scope(&scope, account_id.as_deref(), folder_id)
+        .map_err(|e| format!("查询未读邮件失败: {e}"))?;
+    if unread.is_empty() {
+        return Ok(0);
+    }
+    let ids: Vec<i64> = unread.iter().map(|m| m.0).collect();
+    batch_set_seen(state, ids, true).await
+}
+
+#[tauri::command]
+pub async fn batch_delete_messages(
+    state: State<'_, AppState>,
+    message_ids: Vec<i64>,
+    allow_permanent: Option<bool>,
+) -> Result<usize, String> {
+    if message_ids.is_empty() {
+        return Ok(0);
+    }
+    let metas = state
+        .db
+        .get_messages_meta(&message_ids)
+        .map_err(|e| format!("查询邮件失败: {e}"))?;
+    if metas.is_empty() {
+        return Ok(0);
+    }
+
+    let mut grouped: HashMap<(String, i64), Vec<(i64, u32)>> = HashMap::new();
+    for (mid, aid, fid, uid) in metas {
+        grouped.entry((aid, fid)).or_default().push((mid, uid));
+    }
+
+    let proxy_cfg = proxy::load_proxy_config(&state.db);
+    let allow_perm = allow_permanent.unwrap_or(false);
+    let mut deleted_count = 0usize;
+
+    for ((aid, fid), items) in grouped {
+        let account = state
+            .db
+            .get_account(&aid)
+            .map_err(|e| format!("查询账号失败: {e}"))?
+            .ok_or_else(|| "所属账号不存在".to_string())?;
+        let folder = state
+            .db
+            .get_folder(fid)
+            .map_err(|e| format!("查询文件夹失败: {e}"))?
+            .ok_or_else(|| "所属文件夹不存在".to_string())?;
+        let trash_folder = state
+            .db
+            .find_folder_by_role(&aid, "trash")
+            .map_err(|e| format!("查询垃圾箱文件夹失败，已中止删除: {e}"))?
+            .map(|f| f.remote_name);
+        let cred = oauth::resolve_credential(&state.db, &account, &proxy_cfg)
+            .await
+            .map_err(|e| format!("{e:#}"))?;
+        let uids: Vec<u32> = items.iter().map(|(_, u)| *u).collect();
+
+        if let Err(e) = imap::delete_remote_messages_batch(
+            &account,
+            &cred,
+            Some(&proxy_cfg),
+            &folder.remote_name,
+            folder.uid_validity,
+            &uids,
+            trash_folder.as_deref(),
+            allow_perm,
+        )
+        .await
+        {
+            if deleted_count > 0 {
+                return Err(format!("已成功删除 {deleted_count} 封，但其余文件夹失败: {e:#}"));
+            }
+            return Err(format!("{e:#}"));
+        }
+
+        // 每组远端确认成功后立即落库删除本地记录，避免后续分组失败造成状态脱节
+        let group_ids: Vec<i64> = items.into_iter().map(|(mid, _)| mid).collect();
+        let _ = state.db.delete_messages_local(&group_ids);
+        deleted_count += group_ids.len();
+    }
+
+    Ok(deleted_count)
+}
+
+#[tauri::command]
+pub async fn batch_move_messages(
+    state: State<'_, AppState>,
+    message_ids: Vec<i64>,
+    target_folder_id: i64,
+) -> Result<usize, String> {
+    if message_ids.is_empty() {
+        return Ok(0);
+    }
+    let to_folder = state
+        .db
+        .get_folder(target_folder_id)
+        .map_err(|e| format!("查询目标文件夹失败: {e}"))?
+        .ok_or_else(|| "目标文件夹不存在".to_string())?;
+
+    let metas = state
+        .db
+        .get_messages_meta(&message_ids)
+        .map_err(|e| format!("查询邮件失败: {e}"))?;
+
+    let mut grouped: HashMap<(String, i64), Vec<(i64, u32)>> = HashMap::new();
+    for (mid, aid, fid, uid) in metas {
+        if aid != to_folder.account_id {
+            return Err("批量移动仅支持同一账号内的邮件".to_string());
+        }
+        if fid == target_folder_id {
+            continue;
+        }
+        grouped.entry((aid, fid)).or_default().push((mid, uid));
+    }
+
+    let proxy_cfg = proxy::load_proxy_config(&state.db);
+    let mut moved_count = 0usize;
+    for ((aid, fid), items) in grouped {
+        let account = state
+            .db
+            .get_account(&aid)
+            .map_err(|e| format!("查询账号失败: {e}"))?
+            .ok_or_else(|| "所属账号不存在".to_string())?;
+        let from_folder = state
+            .db
+            .get_folder(fid)
+            .map_err(|e| format!("查询源文件夹失败: {e}"))?
+            .ok_or_else(|| "源文件夹不存在".to_string())?;
+        let cred = oauth::resolve_credential(&state.db, &account, &proxy_cfg)
+            .await
+            .map_err(|e| format!("{e:#}"))?;
+        let uids: Vec<u32> = items.iter().map(|(_, u)| *u).collect();
+
+        if let Err(e) = imap::move_remote_messages_batch(
+            &account,
+            &cred,
+            Some(&proxy_cfg),
+            &from_folder.remote_name,
+            from_folder.uid_validity,
+            &to_folder.remote_name,
+            &uids,
+        )
+        .await
+        {
+            if moved_count > 0 {
+                return Err(format!("已成功移动 {moved_count} 封，但其余文件夹失败: {e:#}"));
+            }
+            return Err(format!("批量移动邮件失败: {e:#}"));
+        }
+
+        let group_ids: Vec<i64> = items.into_iter().map(|(mid, _)| mid).collect();
+        let _ = state.db.delete_messages_local(&group_ids);
+        moved_count += group_ids.len();
+    }
+
+    Ok(moved_count)
+}
+
+#[tauri::command]
+pub fn save_draft(state: State<'_, AppState>, input: SaveDraftInput) -> Result<LocalDraft, String> {
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0);
+    let id = input
+        .id
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| Uuid::new_v4().to_string());
+    let draft = LocalDraft {
+        id,
+        account_id: input.account_id,
+        mode: if input.mode.trim().is_empty() {
+            "new".to_string()
+        } else {
+            input.mode
+        },
+        to_text: input.to_text,
+        cc_text: input.cc_text,
+        bcc_text: input.bcc_text,
+        subject: input.subject,
+        body_html: input.body_html,
+        body_plain: input.body_plain,
+        attachments: input.attachments,
+        quoted_html: input.quoted_html,
+        quoted_plain: input.quoted_plain,
+        quoted_meta_json: input.quoted_meta_json,
+        in_reply_to: input.in_reply_to,
+        references_header: input.references_header,
+        updated_at: now,
+    };
+    state
+        .db
+        .save_draft(&draft)
+        .map_err(|e| format!("保存草稿失败: {e}"))?;
+    Ok(draft)
+}
+
+#[tauri::command]
+pub fn list_drafts(state: State<'_, AppState>) -> Result<Vec<LocalDraft>, String> {
+    state
+        .db
+        .list_drafts()
+        .map_err(|e| format!("读取本地草稿失败: {e}"))
+}
+
+#[tauri::command]
+pub fn delete_draft(state: State<'_, AppState>, draft_id: String) -> Result<(), String> {
+    state
+        .db
+        .delete_draft(&draft_id)
+        .map_err(|e| format!("删除草稿失败: {e}"))
 }

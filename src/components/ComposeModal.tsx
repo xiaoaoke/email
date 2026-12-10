@@ -4,11 +4,18 @@ import { open as openFileDialog } from "@tauri-apps/plugin-dialog";
 import {
   Loader2,
   Paperclip,
+  Save,
   Send,
   Trash2,
   X,
 } from "lucide-react";
-import { sendEmail, type Account } from "../api/client";
+import {
+  deleteDraft,
+  saveDraft,
+  sendEmail,
+  type Account,
+  type LocalDraft,
+} from "../api/client";
 import { sanitizeMailHtml } from "../utils/mailHtml";
 import RichTextEditor from "./RichTextEditor";
 
@@ -20,15 +27,20 @@ export interface QuotedMailMeta {
 }
 
 export interface ComposeDraft {
+  draftId?: string | null;
   mode: "new" | "reply" | "reply_all" | "forward";
   accountId?: string;
   to?: string;
   cc?: string;
+  bcc?: string;
   subject?: string;
   initialText?: string;
+  initialHtml?: string | null;
+  initialAttachments?: string[];
   quotedHtml?: string | null;
   quotedPlain?: string | null;
   quotedMeta?: QuotedMailMeta | null;
+  forwardAttachmentsHint?: string | null;
   inReplyTo?: string | null;
   references?: string | null;
 }
@@ -37,8 +49,11 @@ interface ComposeModalProps {
   open: boolean;
   accounts: Account[];
   draft: ComposeDraft | null;
+  autoLoadRemoteImages: boolean;
+  mailSignature: string;
   onClose: () => void;
   onSent: (msg: string, accountId: string) => void;
+  onDraftChanged?: () => void;
 }
 
 function splitAddresses(raw: string): string[] {
@@ -65,41 +80,83 @@ export default function ComposeModal({
   open,
   accounts,
   draft,
+  autoLoadRemoteImages,
+  mailSignature,
   onClose,
   onSent,
+  onDraftChanged,
 }: ComposeModalProps) {
+  const [activeDraftId, setActiveDraftId] = useState<string | null>(null);
   const [accountId, setAccountId] = useState("");
   const [to, setTo] = useState("");
   const [cc, setCc] = useState("");
+  const [bcc, setBcc] = useState("");
   const [showCc, setShowCc] = useState(false);
+  const [showBcc, setShowBcc] = useState(false);
   const [subject, setSubject] = useState("");
   const [attachments, setAttachments] = useState<string[]>([]);
   const [includeQuote, setIncludeQuote] = useState(true);
   const [quoteHeight, setQuoteHeight] = useState(320);
   const [sending, setSending] = useState(false);
+  const [savingDraft, setSavingDraft] = useState(false);
+  const [draftNotice, setDraftNotice] = useState<string | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const editorRef = useRef<HTMLDivElement>(null);
   const quoteIframeRef = useRef<HTMLIFrameElement>(null);
+  const accountsRef = useRef<Account[]>(accounts);
+  accountsRef.current = accounts;
 
+  // 仅在打开弹窗或切换草稿时初始化表单，绝不因后台新邮件刷新 accounts 数组而清空正在编写的内容
   useEffect(() => {
     if (!open) return;
-    const defaultAcc = draft?.accountId || accounts[0]?.id || "";
+    const defaultAcc = draft?.accountId || accountsRef.current[0]?.id || "";
+    setActiveDraftId(draft?.draftId ?? null);
     setAccountId(defaultAcc);
     setTo(draft?.to ?? "");
     setCc(draft?.cc ?? "");
+    setBcc(draft?.bcc ?? "");
     setShowCc(Boolean(draft?.cc));
+    setShowBcc(Boolean(draft?.bcc));
     setSubject(draft?.subject ?? "");
-    setAttachments([]);
+    setAttachments(draft?.initialAttachments ?? []);
     setIncludeQuote(Boolean(draft?.quotedHtml || draft?.quotedPlain));
     setQuoteHeight(320);
+    setDraftNotice(null);
     setErrorMsg(null);
     if (editorRef.current) {
-      editorRef.current.innerText = draft?.initialText ?? "";
+      if (draft?.initialHtml) {
+        editorRef.current.innerHTML = DOMPurify.sanitize(draft.initialHtml, {
+          USE_PROFILES: { html: true },
+          ADD_ATTR: ["target", "style", "align", "color", "face", "size"],
+          FORBID_TAGS: ["script", "iframe", "object", "embed", "form"],
+        });
+      } else {
+        const baseText = draft?.initialText ?? "";
+        const sig = mailSignature.trim();
+        if (sig && !draft?.draftId) {
+          editorRef.current.innerText = baseText
+            ? `${baseText}\n\n--\n${sig}`
+            : `\n\n--\n${sig}`;
+        } else {
+          editorRef.current.innerText = baseText;
+        }
+      }
       setTimeout(() => {
-        editorRef.current?.focus();
+        const el = editorRef.current;
+        if (!el) return;
+        el.focus();
+        // 把光标放到编辑器最开头，方便用户在签名前直接输入正文
+        const sel = window.getSelection();
+        if (sel) {
+          const range = document.createRange();
+          range.setStart(el, 0);
+          range.collapse(true);
+          sel.removeAllRanges();
+          sel.addRange(range);
+        }
       }, 0);
     }
-  }, [open, draft, accounts]);
+  }, [open, draft, mailSignature]);
 
   useEffect(() => {
     if (!open) return;
@@ -110,11 +167,11 @@ export default function ComposeModal({
     return () => window.removeEventListener("keydown", onKeyDown);
   }, [open, sending, onClose]);
 
-  // 保留原始邮件完整样式（含 <style> 与内嵌图片）供预览和发信拼接
+  // 保留原始邮件完整样式（含 <style> 与内嵌图片），远程图片加载遵循全局隐私设置
   const quotedRendered = useMemo(() => {
     if (!includeQuote || !draft?.quotedHtml) return null;
-    return sanitizeMailHtml(draft.quotedHtml, true);
-  }, [includeQuote, draft?.quotedHtml]);
+    return sanitizeMailHtml(draft.quotedHtml, autoLoadRemoteImages);
+  }, [includeQuote, draft?.quotedHtml, autoLoadRemoteImages]);
 
   if (!open) return null;
 
@@ -141,11 +198,47 @@ export default function ComposeModal({
     }
   };
 
+  const handleSaveDraft = async () => {
+    setErrorMsg(null);
+    setDraftNotice(null);
+    setSavingDraft(true);
+    try {
+      const saved: LocalDraft = await saveDraft({
+        id: activeDraftId,
+        accountId,
+        mode: draft?.mode ?? "new",
+        toText: to,
+        ccText: cc,
+        bccText: bcc,
+        subject,
+        bodyHtml: editorRef.current?.innerHTML ?? "",
+        bodyPlain: editorRef.current?.innerText ?? "",
+        attachments,
+        quotedHtml: includeQuote ? (draft?.quotedHtml ?? null) : null,
+        quotedPlain: includeQuote ? (draft?.quotedPlain ?? null) : null,
+        quotedMetaJson:
+          includeQuote && draft?.quotedMeta
+            ? JSON.stringify(draft.quotedMeta)
+            : null,
+        inReplyTo: draft?.inReplyTo ?? null,
+        referencesHeader: draft?.references ?? null,
+      });
+      setActiveDraftId(saved.id);
+      setDraftNotice("草稿已保存到本地草稿箱");
+      onDraftChanged?.();
+    } catch (err) {
+      setErrorMsg(`保存草稿失败：${String(err)}`);
+    } finally {
+      setSavingDraft(false);
+    }
+  };
+
   const handleSend = async (e: React.FormEvent) => {
     e.preventDefault();
     setErrorMsg(null);
     const toList = splitAddresses(to);
     const ccList = splitAddresses(cc);
+    const bccList = splitAddresses(bcc);
 
     if (!accountId) {
       setErrorMsg("请先添加并选择发件邮箱账号。");
@@ -196,6 +289,7 @@ export default function ComposeModal({
         accountId,
         to: toList,
         cc: ccList,
+        bcc: bccList,
         subject: subject.trim() || "(无主题)",
         textPlain: finalPlain,
         textHtml: finalHtml,
@@ -203,6 +297,10 @@ export default function ComposeModal({
         references: draft?.references ?? null,
         attachmentPaths: attachments,
       });
+      if (activeDraftId) {
+        await deleteDraft(activeDraftId).catch(() => {});
+        onDraftChanged?.();
+      }
       onSent(msg, accountId);
       onClose();
     } catch (err) {
@@ -300,15 +398,26 @@ export default function ComposeModal({
               placeholder="输入邮箱地址，多个地址用逗号分隔"
               className="flex-1 bg-transparent text-sm text-slate-900 outline-none"
             />
-            {!showCc && (
-              <button
-                type="button"
-                onClick={() => setShowCc(true)}
-                className="cursor-pointer text-xs font-medium text-blue-600 hover:text-blue-700"
-              >
-                抄送
-              </button>
-            )}
+            <div className="flex items-center gap-2.5">
+              {!showCc && (
+                <button
+                  type="button"
+                  onClick={() => setShowCc(true)}
+                  className="cursor-pointer text-xs font-medium text-blue-600 hover:text-blue-700"
+                >
+                  抄送
+                </button>
+              )}
+              {!showBcc && (
+                <button
+                  type="button"
+                  onClick={() => setShowBcc(true)}
+                  className="cursor-pointer text-xs font-medium text-blue-600 hover:text-blue-700"
+                >
+                  密送
+                </button>
+              )}
+            </div>
           </div>
 
           {showCc && (
@@ -325,6 +434,25 @@ export default function ComposeModal({
                 value={cc}
                 onChange={(e) => setCc(e.target.value)}
                 placeholder="输入抄送邮箱，多个地址用逗号分隔"
+                className="flex-1 bg-transparent text-sm text-slate-900 outline-none"
+              />
+            </div>
+          )}
+
+          {showBcc && (
+            <div className="flex items-center gap-3 py-2.5">
+              <label
+                htmlFor="compose-bcc"
+                className="w-16 shrink-0 text-xs font-medium text-slate-500"
+              >
+                密送
+              </label>
+              <input
+                id="compose-bcc"
+                type="text"
+                value={bcc}
+                onChange={(e) => setBcc(e.target.value)}
+                placeholder="输入密送邮箱，收件人之间互不可见"
                 className="flex-1 bg-transparent text-sm text-slate-900 outline-none"
               />
             </div>
@@ -350,6 +478,11 @@ export default function ComposeModal({
 
         {/* 富媒体编辑器 + 保留原样式的引用区 */}
         <div className="flex-1 overflow-y-auto">
+          {draft?.forwardAttachmentsHint && (
+            <div className="border-b border-amber-200 bg-amber-50 px-5 py-2 text-xs text-amber-900">
+              {draft.forwardAttachmentsHint}
+            </div>
+          )}
           <RichTextEditor
             editorRef={editorRef}
             placeholder={
@@ -441,28 +574,49 @@ export default function ComposeModal({
           </div>
         )}
 
+        {draftNotice && !errorMsg && (
+          <div className="border-t border-emerald-200 bg-emerald-50 px-5 py-1.5 text-xs text-emerald-700">
+            {draftNotice}
+          </div>
+        )}
+
         {/* 底部操作栏 */}
-        <div className="flex items-center justify-end gap-2 border-t border-slate-200 bg-white px-5 py-3">
+        <div className="flex items-center justify-between border-t border-slate-200 bg-white px-5 py-3">
           <button
             type="button"
-            onClick={onClose}
-            disabled={sending}
-            className="cursor-pointer rounded-lg px-4 py-2 text-sm font-medium text-slate-600 transition hover:bg-slate-100 disabled:opacity-60"
+            onClick={() => void handleSaveDraft()}
+            disabled={sending || savingDraft}
+            className="inline-flex cursor-pointer items-center gap-1.5 rounded-lg border border-slate-200 bg-slate-50 px-3.5 py-2 text-xs font-medium text-slate-700 transition hover:bg-slate-100 disabled:opacity-60"
           >
-            取消
-          </button>
-          <button
-            type="submit"
-            disabled={sending}
-            className="inline-flex cursor-pointer items-center gap-1.5 rounded-lg bg-blue-600 px-5 py-2 text-sm font-medium text-white shadow-xs transition hover:bg-blue-700 disabled:cursor-not-allowed disabled:opacity-60"
-          >
-            {sending ? (
-              <Loader2 className="h-4 w-4 animate-spin" />
+            {savingDraft ? (
+              <Loader2 className="h-3.5 w-3.5 animate-spin" />
             ) : (
-              <Send className="h-4 w-4" />
+              <Save className="h-3.5 w-3.5" />
             )}
-            {sending ? "正在发送..." : "发送"}
+            存草稿
           </button>
+          <div className="flex items-center gap-2">
+            <button
+              type="button"
+              onClick={onClose}
+              disabled={sending}
+              className="cursor-pointer rounded-lg px-4 py-2 text-sm font-medium text-slate-600 transition hover:bg-slate-100 disabled:opacity-60"
+            >
+              取消
+            </button>
+            <button
+              type="submit"
+              disabled={sending}
+              className="inline-flex cursor-pointer items-center gap-1.5 rounded-lg bg-blue-600 px-5 py-2 text-sm font-medium text-white shadow-xs transition hover:bg-blue-700 disabled:cursor-not-allowed disabled:opacity-60"
+            >
+              {sending ? (
+                <Loader2 className="h-4 w-4 animate-spin" />
+              ) : (
+                <Send className="h-4 w-4" />
+              )}
+              {sending ? "正在发送..." : "发送"}
+            </button>
+          </div>
         </div>
       </form>
     </div>

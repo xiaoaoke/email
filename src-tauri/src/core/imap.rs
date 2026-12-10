@@ -6,8 +6,9 @@ use async_imap::{Authenticator, Session};
 use base64::Engine;
 use futures::TryStreamExt;
 use rustls::pki_types::ServerName;
+use std::collections::HashMap;
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 use tokio::fs::{self, File};
 use tokio::io::AsyncWriteExt;
@@ -17,6 +18,39 @@ use tokio_rustls::client::TlsStream;
 use tokio_rustls::TlsConnector;
 
 pub type ImapSession = Session<TlsStream<TcpStream>>;
+
+static FOLDER_SYNC_LOCKS: OnceLock<Mutex<HashMap<i64, Arc<tokio::sync::Mutex<()>>>>> =
+    OnceLock::new();
+
+/// 按 folder_id 串行协调后台 IDLE 与手动同步任务，防止并发写回导致代次或游标倒退
+pub fn folder_sync_lock(folder_id: i64) -> Arc<tokio::sync::Mutex<()>> {
+    let map = FOLDER_SYNC_LOCKS.get_or_init(|| Mutex::new(HashMap::new()));
+    let mut guard = map.lock().unwrap_or_else(|e| e.into_inner());
+    guard
+        .entry(folder_id)
+        .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
+        .clone()
+}
+
+/// 严格校验 tagged OK 的 UID STORE（规避 async-imap 0.10.4 stream 对 NO 响应静默结束的缺陷）
+async fn uid_store_checked(session: &mut ImapSession, uid_set: &str, cmd: &str) -> Result<()> {
+    let raw_cmd = format!("UID STORE {uid_set} {cmd}");
+    session
+        .run_command_and_check_ok(&raw_cmd)
+        .await
+        .with_context(|| format!("服务端拒绝执行标志更新 ({raw_cmd})"))?;
+    Ok(())
+}
+
+/// 严格校验 tagged OK 的 UID EXPUNGE（规避 async-imap 0.10.4 stream 对 NO 响应静默结束的缺陷）
+async fn uid_expunge_checked(session: &mut ImapSession, uid_set: &str) -> Result<()> {
+    let raw_cmd = format!("UID EXPUNGE {uid_set}");
+    session
+        .run_command_and_check_ok(&raw_cmd)
+        .await
+        .context("邮件已标记删除，但服务器拒绝或不支持 UID EXPUNGE 彻底清除，请刷新后确认")?;
+    Ok(())
+}
 
 struct XOAuth2Authenticator {
     user: String,
@@ -250,40 +284,88 @@ pub async fn sync_folder_headers(
     })
 }
 
-/// 轻量刷新最近已有邮件的远端已读/星标标志
+/// 轻量刷新最近已有邮件的远端已读/星标标志（操作前严格校验 UIDVALIDITY，并显式校验服务端 tagged OK）
 pub async fn fetch_recent_flags(
     session: &mut ImapSession,
     remote_folder: &str,
+    expected_uid_validity: u32,
     min_uid: u32,
     max_uid: u32,
 ) -> Result<Vec<(u32, bool, bool)>> {
     if min_uid == 0 || max_uid < min_uid {
         return Ok(vec![]);
     }
-    session.select(remote_folder).await?;
-    let range = format!("{min_uid}:{max_uid}");
-    let mut stream = session.uid_fetch(&range, "(UID FLAGS)").await?;
+    select_and_verify_uid_validity(session, remote_folder, expected_uid_validity).await?;
+    // 显式读取响应并校验 tagged OK，确保服务端返回 NO/BAD 或断线时直接报错，绝不把拒绝响应当成空集清空本地
+    let cmd = format!("UID FETCH {min_uid}:{max_uid} (UID FLAGS)");
+    let req_id = session
+        .run_command(&cmd)
+        .await
+        .with_context(|| format!("发送标志查询命令失败 ({cmd})"))?;
+
     let mut result = Vec::new();
-    while let Some(fetch) = stream.try_next().await? {
-        if let Some(uid) = fetch.uid {
-            let (is_seen, is_flagged) = extract_flags(&fetch);
-            result.push((uid, is_seen, is_flagged));
+    loop {
+        let resp_data = match session.read_response().await {
+            Some(Ok(data)) => data,
+            Some(Err(e)) => return Err(anyhow!("读取邮件标志响应失败: {e}")),
+            None => return Err(anyhow!("查询邮件标志时连接意外断开")),
+        };
+        match resp_data.parsed() {
+            async_imap::imap_proto::types::Response::Fetch(_, attrs) => {
+                let mut uid: Option<u32> = None;
+                let mut is_seen = false;
+                let mut is_flagged = false;
+                for attr in attrs {
+                    match attr {
+                        async_imap::imap_proto::types::AttributeValue::Uid(u) => uid = Some(*u),
+                        async_imap::imap_proto::types::AttributeValue::Flags(flags) => {
+                            for f in flags {
+                                let lower = f.to_ascii_lowercase();
+                                if lower == "\\seen" {
+                                    is_seen = true;
+                                } else if lower == "\\flagged" {
+                                    is_flagged = true;
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                if let Some(u) = uid {
+                    result.push((u, is_seen, is_flagged));
+                }
+            }
+            async_imap::imap_proto::types::Response::Done {
+                tag,
+                status,
+                information,
+                ..
+            } if tag.0 == req_id.0 => match status {
+                async_imap::imap_proto::types::Status::Ok => return Ok(result),
+                other => {
+                    return Err(anyhow!(
+                        "服务端拒绝查询邮件标志 ({other:?}): {}",
+                        information.as_deref().unwrap_or("")
+                    ));
+                }
+            },
+            _ => {}
         }
     }
-    Ok(result)
 }
 
-/// 向前加载比本地最早 UID 更早的历史邮件头（每次最多 50 封）
+/// 向前加载比本地最早 UID 更早的历史邮件头（每次最多 50 封，操作前校验 UIDVALIDITY）
 pub async fn fetch_older_headers(
     session: &mut ImapSession,
     remote_folder: &str,
+    expected_uid_validity: u32,
     before_uid: u32,
     limit: usize,
 ) -> Result<Vec<NewMessageHeader>> {
     if before_uid <= 1 {
         return Ok(vec![]);
     }
-    session.select(remote_folder).await?;
+    select_and_verify_uid_validity(session, remote_folder, expected_uid_validity).await?;
     let search_query = format!("UID 1:{}", before_uid - 1);
     let uids = session
         .uid_search(&search_query)
@@ -324,11 +406,33 @@ pub async fn fetch_older_headers(
     Ok(headers)
 }
 
+async fn select_and_verify_uid_validity(
+    session: &mut ImapSession,
+    remote_folder: &str,
+    expected_uid_validity: u32,
+) -> Result<()> {
+    let mailbox = session
+        .select(remote_folder)
+        .await
+        .with_context(|| format!("选择文件夹失败: {remote_folder}"))?;
+    if expected_uid_validity != 0 {
+        if let Some(server_uv) = mailbox.uid_validity {
+            if server_uv != expected_uid_validity {
+                return Err(anyhow!(
+                    "文件夹 {remote_folder} 已在服务端重建（UIDVALIDITY 变更），已中止操作以防误操作，请先点击刷新同步"
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
 pub async fn download_eml_if_needed(
     account: &Account,
     credential: &str,
     proxy_cfg: Option<&proxy::ProxyConfig>,
     remote_folder: &str,
+    expected_uid_validity: u32,
     uid: u32,
     eml_path: &Path,
 ) -> Result<()> {
@@ -345,10 +449,7 @@ pub async fn download_eml_if_needed(
         proxy_cfg,
     )
     .await?;
-    session
-        .select(remote_folder)
-        .await
-        .with_context(|| format!("选择文件夹失败: {remote_folder}"))?;
+    select_and_verify_uid_validity(&mut session, remote_folder, expected_uid_validity).await?;
 
     let mut fetch_stream = session
         .uid_fetch(uid.to_string(), "BODY.PEEK[]")
@@ -361,9 +462,14 @@ pub async fn download_eml_if_needed(
             if let Some(parent) = eml_path.parent() {
                 fs::create_dir_all(parent).await?;
             }
-            let mut file = File::create(eml_path).await?;
-            file.write_all(body_bytes).await?;
-            file.flush().await?;
+            // 先写临时文件再原子重命名，避免中断后留下半截损坏缓存
+            let tmp_path = eml_path.with_extension("eml.tmp");
+            {
+                let mut file = File::create(&tmp_path).await?;
+                file.write_all(body_bytes).await?;
+                file.flush().await?;
+            }
+            fs::rename(&tmp_path, eml_path).await?;
             written = true;
             break;
         }
@@ -383,6 +489,7 @@ pub async fn update_remote_flag(
     credential: &str,
     proxy_cfg: Option<&proxy::ProxyConfig>,
     remote_folder: &str,
+    expected_uid_validity: u32,
     uid: u32,
     flag_name: &str,
     add: bool,
@@ -396,15 +503,13 @@ pub async fn update_remote_flag(
         proxy_cfg,
     )
     .await?;
-    session.select(remote_folder).await?;
+    select_and_verify_uid_validity(&mut session, remote_folder, expected_uid_validity).await?;
     let cmd = if add {
         format!("+FLAGS.SILENT ({flag_name})")
     } else {
         format!("-FLAGS.SILENT ({flag_name})")
     };
-    let mut stream = session.uid_store(uid.to_string(), &cmd).await?;
-    while let Some(_) = stream.try_next().await? {}
-    drop(stream);
+    uid_store_checked(&mut session, &uid.to_string(), &cmd).await?;
     let _ = session.logout().await;
     Ok(())
 }
@@ -414,6 +519,7 @@ pub async fn move_remote_message(
     credential: &str,
     proxy_cfg: Option<&proxy::ProxyConfig>,
     from_folder: &str,
+    expected_uid_validity: u32,
     to_folder: &str,
     uid: u32,
 ) -> Result<()> {
@@ -429,19 +535,20 @@ pub async fn move_remote_message(
         proxy_cfg,
     )
     .await?;
-    session.select(from_folder).await?;
-    session
-        .uid_copy(uid.to_string(), to_folder)
-        .await
-        .with_context(|| format!("复制邮件到目标文件夹 {to_folder} 失败"))?;
-    let mut stream = session
-        .uid_store(uid.to_string(), "+FLAGS.SILENT (\\Deleted)")
-        .await?;
-    while let Some(_) = stream.try_next().await? {}
-    drop(stream);
-    let mut exp = Box::pin(session.expunge().await?);
-    while let Some(_) = exp.try_next().await? {}
-    drop(exp);
+    select_and_verify_uid_validity(&mut session, from_folder, expected_uid_validity).await?;
+
+    let uid_str = uid.to_string();
+    // 优先使用 RFC 6851 UID MOVE（原子移动，不影响其他邮件）
+    if session.uid_mv(&uid_str, to_folder).await.is_err() {
+        // 服务器不支持 MOVE 扩展时，回退 UID COPY + 标记删除 + 限定单 UID 的 UID EXPUNGE
+        session
+            .uid_copy(&uid_str, to_folder)
+            .await
+            .with_context(|| format!("复制邮件到目标文件夹 {to_folder} 失败"))?;
+        uid_store_checked(&mut session, &uid_str, "+FLAGS.SILENT (\\Deleted)").await?;
+        uid_expunge_checked(&mut session, &uid_str).await?;
+    }
+
     let _ = session.logout().await;
     Ok(())
 }
@@ -451,14 +558,64 @@ pub async fn delete_remote_message(
     credential: &str,
     proxy_cfg: Option<&proxy::ProxyConfig>,
     from_folder: &str,
+    expected_uid_validity: u32,
     uid: u32,
     trash_folder: Option<&str>,
+    allow_permanent: bool,
 ) -> Result<()> {
     if let Some(trash) = trash_folder {
         if trash != from_folder {
-            return move_remote_message(account, credential, proxy_cfg, from_folder, trash, uid)
-                .await;
+            return move_remote_message(
+                account,
+                credential,
+                proxy_cfg,
+                from_folder,
+                expected_uid_validity,
+                trash,
+                uid,
+            )
+            .await;
         }
+    } else if !allow_permanent {
+        return Err(anyhow!("TRASH_NOT_FOUND"));
+    }
+
+    if !allow_permanent && trash_folder != Some(from_folder) {
+        return Err(anyhow!("TRASH_NOT_FOUND"));
+    }
+
+    let mut session = connect_and_login(
+        &account.imap_host,
+        account.imap_port,
+        &account.email,
+        credential,
+        &account.auth_type,
+        proxy_cfg,
+    )
+    .await?;
+    select_and_verify_uid_validity(&mut session, from_folder, expected_uid_validity).await?;
+
+    let uid_str = uid.to_string();
+    uid_store_checked(&mut session, &uid_str, "+FLAGS.SILENT (\\Deleted)").await?;
+    uid_expunge_checked(&mut session, &uid_str).await?;
+
+    let _ = session.logout().await;
+    Ok(())
+}
+
+/// 单次 IMAP 会话内批量更新多个 UID 的标志（如 \Seen / \Flagged）
+pub async fn update_remote_flags_batch(
+    account: &Account,
+    credential: &str,
+    proxy_cfg: Option<&proxy::ProxyConfig>,
+    remote_folder: &str,
+    expected_uid_validity: u32,
+    uids: &[u32],
+    flag_name: &str,
+    add: bool,
+) -> Result<()> {
+    if uids.is_empty() {
+        return Ok(());
     }
     let mut session = connect_and_login(
         &account.imap_host,
@@ -469,15 +626,124 @@ pub async fn delete_remote_message(
         proxy_cfg,
     )
     .await?;
-    session.select(from_folder).await?;
-    let mut stream = session
-        .uid_store(uid.to_string(), "+FLAGS.SILENT (\\Deleted)")
-        .await?;
-    while let Some(_) = stream.try_next().await? {}
-    drop(stream);
-    let mut exp = Box::pin(session.expunge().await?);
-    while let Some(_) = exp.try_next().await? {}
-    drop(exp);
+    select_and_verify_uid_validity(&mut session, remote_folder, expected_uid_validity).await?;
+    let cmd = if add {
+        format!("+FLAGS.SILENT ({flag_name})")
+    } else {
+        format!("-FLAGS.SILENT ({flag_name})")
+    };
+    for chunk in uids.chunks(100) {
+        let uid_set = chunk
+            .iter()
+            .map(|u| u.to_string())
+            .collect::<Vec<_>>()
+            .join(",");
+        uid_store_checked(&mut session, &uid_set, &cmd).await?;
+    }
+    let _ = session.logout().await;
+    Ok(())
+}
+
+/// 单次 IMAP 会话内批量移动多个 UID 到目标文件夹
+pub async fn move_remote_messages_batch(
+    account: &Account,
+    credential: &str,
+    proxy_cfg: Option<&proxy::ProxyConfig>,
+    from_folder: &str,
+    expected_uid_validity: u32,
+    to_folder: &str,
+    uids: &[u32],
+) -> Result<()> {
+    if uids.is_empty() || from_folder == to_folder {
+        return Ok(());
+    }
+    let mut session = connect_and_login(
+        &account.imap_host,
+        account.imap_port,
+        &account.email,
+        credential,
+        &account.auth_type,
+        proxy_cfg,
+    )
+    .await?;
+    select_and_verify_uid_validity(&mut session, from_folder, expected_uid_validity).await?;
+
+    for chunk in uids.chunks(100) {
+        let uid_set = chunk
+            .iter()
+            .map(|u| u.to_string())
+            .collect::<Vec<_>>()
+            .join(",");
+        if session.uid_mv(&uid_set, to_folder).await.is_err() {
+            session
+                .uid_copy(&uid_set, to_folder)
+                .await
+                .with_context(|| format!("批量复制邮件到目标文件夹 {to_folder} 失败"))?;
+            uid_store_checked(&mut session, &uid_set, "+FLAGS.SILENT (\\Deleted)").await?;
+            uid_expunge_checked(&mut session, &uid_set).await?;
+        }
+    }
+
+    let _ = session.logout().await;
+    Ok(())
+}
+
+/// 单次 IMAP 会话内批量删除多个 UID（有垃圾箱移入垃圾箱，否则按 allow_permanent 决定是否限定 UID 清除）
+pub async fn delete_remote_messages_batch(
+    account: &Account,
+    credential: &str,
+    proxy_cfg: Option<&proxy::ProxyConfig>,
+    from_folder: &str,
+    expected_uid_validity: u32,
+    uids: &[u32],
+    trash_folder: Option<&str>,
+    allow_permanent: bool,
+) -> Result<()> {
+    if uids.is_empty() {
+        return Ok(());
+    }
+    if let Some(trash) = trash_folder {
+        if trash != from_folder {
+            return move_remote_messages_batch(
+                account,
+                credential,
+                proxy_cfg,
+                from_folder,
+                expected_uid_validity,
+                trash,
+                uids,
+            )
+            .await;
+        }
+    } else if !allow_permanent {
+        return Err(anyhow!("TRASH_NOT_FOUND"));
+    }
+
+    if !allow_permanent && trash_folder != Some(from_folder) {
+        return Err(anyhow!("TRASH_NOT_FOUND"));
+    }
+
+    let mut session = connect_and_login(
+        &account.imap_host,
+        account.imap_port,
+        &account.email,
+        credential,
+        &account.auth_type,
+        proxy_cfg,
+    )
+    .await?;
+    select_and_verify_uid_validity(&mut session, from_folder, expected_uid_validity).await?;
+
+    for chunk in uids.chunks(100) {
+        let uid_set = chunk
+            .iter()
+            .map(|u| u.to_string())
+            .collect::<Vec<_>>()
+            .join(",");
+        uid_store_checked(&mut session, &uid_set, "+FLAGS.SILENT (\\Deleted)").await?;
+        uid_expunge_checked(&mut session, &uid_set).await?;
+    }
+
     let _ = session.logout().await;
     Ok(())
 }

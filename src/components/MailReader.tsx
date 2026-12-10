@@ -16,6 +16,7 @@ import {
   Paperclip,
   Reply,
   ReplyAll,
+  ShieldAlert,
   Star,
   Trash2,
 } from "lucide-react";
@@ -30,6 +31,8 @@ import {
 
 interface MailReaderProps {
   detail: MessageDetail | null;
+  selectedMessageId: number | null;
+  autoLoadRemoteImages: boolean;
   threadItems: ThreadItem[];
   accountFolders: Folder[];
   loading: boolean;
@@ -52,6 +55,8 @@ function formatSize(bytes: number): string {
 
 export default function MailReader({
   detail,
+  selectedMessageId,
+  autoLoadRemoteImages,
   threadItems,
   accountFolders,
   loading,
@@ -65,6 +70,9 @@ export default function MailReader({
   onMove,
   onNotify,
 }: MailReaderProps) {
+  const [allowRemoteMap, setAllowRemoteMap] = useState<Record<number, boolean>>(
+    {}
+  );
   const [moveOpen, setMoveOpen] = useState(false);
   const [threadExpanded, setThreadExpanded] = useState(true);
   const iframeRef = useRef<HTMLIFrameElement>(null);
@@ -90,11 +98,18 @@ export default function MailReader({
     });
   };
 
+  const effectiveAllowRemote =
+    autoLoadRemoteImages || (detail ? Boolean(allowRemoteMap[detail.id]) : false);
+
+  const isStaleDetail =
+    detail !== null &&
+    selectedMessageId !== null &&
+    detail.id !== selectedMessageId;
+
   const rendered = useMemo(() => {
     if (!detail?.textHtml) return null;
-    // 默认直接加载显示邮件中的远程图片，同时通过 DOMPurify + 沙箱 iframe 保持禁止脚本执行
-    return sanitizeMailHtml(detail.textHtml, true);
-  }, [detail?.id, detail?.textHtml]);
+    return sanitizeMailHtml(detail.textHtml, effectiveAllowRemote);
+  }, [detail?.id, detail?.textHtml, effectiveAllowRemote]);
 
   const handleOpenAttachment = async (att: AttachmentRecord) => {
     try {
@@ -134,7 +149,7 @@ export default function MailReader({
     );
   }
 
-  if (!detail) {
+  if (!detail || isStaleDetail) {
     return (
       <div className="flex flex-1 flex-col items-center justify-center bg-white text-slate-400">
         <MailOpen className="mb-3 h-11 w-11 text-slate-300" />
@@ -305,6 +320,26 @@ export default function MailReader({
           )}
         </div>
 
+        {rendered && rendered.blockedRemoteCount > 0 && !effectiveAllowRemote && (
+          <div className="mt-3 flex items-center justify-between gap-3 rounded-lg border border-amber-200 bg-amber-50 px-3 py-2 text-xs text-amber-900">
+            <div className="flex items-center gap-2">
+              <ShieldAlert className="h-4 w-4 shrink-0 text-amber-600" />
+              <span>
+                已拦截 {rendered.blockedRemoteCount} 张远程图片以保护隐私。
+              </span>
+            </div>
+            <button
+              type="button"
+              onClick={() =>
+                setAllowRemoteMap((prev) => ({ ...prev, [detail.id]: true }))
+              }
+              className="shrink-0 cursor-pointer rounded-md bg-amber-600 px-2.5 py-1 font-medium text-white transition hover:bg-amber-700"
+            >
+              显示远程图片
+            </button>
+          </div>
+        )}
+
         {/* 往来邮件会话聚合条 */}
         {threadItems.length > 1 && (
           <div className="mt-3 rounded-lg border border-slate-200 bg-slate-50/80">
@@ -397,7 +432,7 @@ export default function MailReader({
         {rendered ? (
           <iframe
             ref={iframeRef}
-            key={detail.id}
+            key={`${detail.id}-${effectiveAllowRemote ? "remote" : "safe"}`}
             title={detail.subject}
             sandbox="allow-same-origin"
             srcDoc={rendered.html}

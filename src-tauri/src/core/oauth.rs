@@ -4,14 +4,30 @@ use anyhow::{anyhow, Context, Result};
 use base64::Engine;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tauri::AppHandle;
 use tauri_plugin_opener::OpenerExt;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
-use tokio::time::timeout;
+use tokio::time::{timeout, Instant};
 use url::Url;
 use uuid::Uuid;
+
+const OAUTH_GOOGLE_SECRET_KEYRING_KEY: &str = "oauth_google_client_secret";
+
+static REFRESH_LOCKS: OnceLock<Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>> =
+    OnceLock::new();
+
+fn account_refresh_lock(account_id: &str) -> Arc<tokio::sync::Mutex<()>> {
+    let map = REFRESH_LOCKS.get_or_init(|| Mutex::new(HashMap::new()));
+    let mut guard = map.lock().unwrap_or_else(|e| e.into_inner());
+    guard
+        .entry(account_id.to_string())
+        .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
+        .clone()
+}
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -38,17 +54,31 @@ struct TokenEndpointResponse {
 }
 
 pub fn load_oauth_settings(db: &Database) -> OAuthClientSettings {
+    let google_client_secret = match keyring::get_password(OAUTH_GOOGLE_SECRET_KEYRING_KEY) {
+        Ok(secret) if !secret.trim().is_empty() => secret,
+        _ => {
+            // 兼容迁移旧版本存放在 SQLite 中的明文 secret，迁入系统凭据库后立即清空明文
+            let legacy = db
+                .get_setting("oauth_google_client_secret")
+                .ok()
+                .flatten()
+                .unwrap_or_default();
+            if !legacy.trim().is_empty() {
+                if keyring::save_password(OAUTH_GOOGLE_SECRET_KEYRING_KEY, legacy.trim()).is_ok() {
+                    let _ = db.set_setting("oauth_google_client_secret", "");
+                }
+            }
+            legacy
+        }
+    };
+
     OAuthClientSettings {
         google_client_id: db
             .get_setting("oauth_google_client_id")
             .ok()
             .flatten()
             .unwrap_or_default(),
-        google_client_secret: db
-            .get_setting("oauth_google_client_secret")
-            .ok()
-            .flatten()
-            .unwrap_or_default(),
+        google_client_secret,
         microsoft_client_id: db
             .get_setting("oauth_microsoft_client_id")
             .ok()
@@ -59,10 +89,14 @@ pub fn load_oauth_settings(db: &Database) -> OAuthClientSettings {
 
 pub fn save_oauth_settings(db: &Database, cfg: &OAuthClientSettings) -> Result<()> {
     db.set_setting("oauth_google_client_id", cfg.google_client_id.trim())?;
-    db.set_setting(
-        "oauth_google_client_secret",
-        cfg.google_client_secret.trim(),
-    )?;
+    let secret = cfg.google_client_secret.trim();
+    if secret.is_empty() {
+        keyring::delete_password(OAUTH_GOOGLE_SECRET_KEYRING_KEY)?;
+    } else {
+        keyring::save_password(OAUTH_GOOGLE_SECRET_KEYRING_KEY, secret)?;
+    }
+    // 确保存储在数据库中的旧明文被彻底清除
+    db.set_setting("oauth_google_client_secret", "")?;
     db.set_setting("oauth_microsoft_client_id", cfg.microsoft_client_id.trim())?;
     Ok(())
 }
@@ -164,19 +198,38 @@ pub async fn authorize_in_browser(
         .open_url(url.as_str(), None::<&str>)
         .context("拉起系统默认浏览器进行 OAuth2 授权失败")?;
 
-    // 等待浏览器重定向回调（最长 3 分钟）
-    let (mut socket, _) = timeout(Duration::from_secs(180), listener.accept())
-        .await
-        .context("等待浏览器 OAuth2 授权超时（3 分钟）")??;
+    // 等待浏览器重定向回调（最长 3 分钟），循环跳过 /favicon.ico 等非 /callback 请求
+    let deadline = Instant::now() + Duration::from_secs(180);
+    let (mut socket, req_path) = loop {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(anyhow!("等待浏览器 OAuth2 授权超时（3 分钟）"));
+        }
+        let (mut sock, _) = timeout(remaining, listener.accept())
+            .await
+            .context("等待浏览器 OAuth2 授权超时（3 分钟）")??;
 
-    let mut req_buf = [0u8; 4096];
-    let n = socket.read(&mut req_buf).await?;
-    let req_text = String::from_utf8_lossy(&req_buf[..n]);
-    let req_path = req_text
-        .lines()
-        .next()
-        .and_then(|line| line.split_whitespace().nth(1))
-        .unwrap_or("/");
+        let mut req_buf = [0u8; 4096];
+        let n = match timeout(Duration::from_secs(10), sock.read(&mut req_buf)).await {
+            Ok(Ok(n)) if n > 0 => n,
+            _ => continue,
+        };
+        let req_text = String::from_utf8_lossy(&req_buf[..n]);
+        let path_with_query = req_text
+            .lines()
+            .next()
+            .and_then(|line| line.split_whitespace().nth(1))
+            .unwrap_or("/")
+            .to_string();
+        let pure_path = path_with_query.split('?').next().unwrap_or("/");
+        if pure_path != "/callback" {
+            let not_found = "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+            let _ = sock.write_all(not_found.as_bytes()).await;
+            let _ = sock.flush().await;
+            continue;
+        }
+        break (sock, path_with_query);
+    };
 
     let callback_url = Url::parse(&format!("http://127.0.0.1:{port}{req_path}"))?;
     let mut code: Option<String> = None;
@@ -262,6 +315,15 @@ pub async fn resolve_credential(
     if account.auth_type != "oauth2" {
         return keyring::get_password(&account.id);
     }
+
+    let bundle = load_token_bundle(&account.id)?;
+    if bundle.expires_at > now_ts() + 120 && !bundle.access_token.is_empty() {
+        return Ok(bundle.access_token);
+    }
+
+    // 同一账号的 OAuth2 刷新串行化，防止 IDLE 与手动同步并发刷新造成令牌覆盖或失效
+    let lock = account_refresh_lock(&account.id);
+    let _guard = lock.lock().await;
 
     let mut bundle = load_token_bundle(&account.id)?;
     if bundle.expires_at > now_ts() + 120 && !bundle.access_token.is_empty() {

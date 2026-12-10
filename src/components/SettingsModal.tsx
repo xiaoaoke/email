@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import { Globe, KeyRound, Loader2, Save, X } from "lucide-react";
+import { FileSignature, Globe, Image, KeyRound, Loader2, Save, X } from "lucide-react";
 import {
   getNetworkOAuthSettings,
   saveNetworkOAuthSettings,
@@ -8,12 +8,20 @@ import {
 
 interface SettingsModalProps {
   open: boolean;
+  autoLoadRemoteImages: boolean;
+  onChangeAutoLoadRemoteImages: (next: boolean) => void;
+  mailSignature: string;
+  onChangeMailSignature: (next: string) => void;
   onClose: () => void;
   onSaved: (msg: string) => void;
 }
 
 export default function SettingsModal({
   open,
+  autoLoadRemoteImages,
+  onChangeAutoLoadRemoteImages,
+  mailSignature,
+  onChangeMailSignature,
   onClose,
   onSaved,
 }: SettingsModalProps) {
@@ -22,12 +30,16 @@ export default function SettingsModal({
   const [msClientId, setMsClientId] = useState("");
   const [googleClientId, setGoogleClientId] = useState("");
   const [googleClientSecret, setGoogleClientSecret] = useState("");
+  const [remoteImagesDraft, setRemoteImagesDraft] = useState(autoLoadRemoteImages);
+  const [signatureDraft, setSignatureDraft] = useState(mailSignature);
   const [saving, setSaving] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
 
   useEffect(() => {
     if (!open) return;
     setErrorMsg(null);
+    setRemoteImagesDraft(autoLoadRemoteImages);
+    setSignatureDraft(mailSignature);
     void getNetworkOAuthSettings()
       .then((s) => {
         setProxyEnabled(s.proxy.enabled);
@@ -67,7 +79,9 @@ export default function SettingsModal({
         },
       };
       await saveNetworkOAuthSettings(payload);
-      onSaved("网络代理与 OAuth2 配置已保存");
+      onChangeAutoLoadRemoteImages(remoteImagesDraft);
+      onChangeMailSignature(signatureDraft);
+      onSaved("代理、OAuth2、阅读隐私与邮件签名设置已保存");
       onClose();
     } catch (err) {
       setErrorMsg(String(err));
@@ -106,6 +120,46 @@ export default function SettingsModal({
         </div>
 
         <div className="max-h-[70vh] space-y-5 overflow-y-auto px-5 py-4">
+          {/* 阅读隐私设置 */}
+          <section className="space-y-2 rounded-lg border border-slate-200 bg-slate-50/70 p-3.5">
+            <div className="flex items-center justify-between">
+              <div className="flex items-center gap-2 text-sm font-semibold text-slate-800">
+                <Image className="h-4 w-4 text-blue-600" />
+                <span>默认自动显示邮件远程图片</span>
+              </div>
+              <label className="inline-flex cursor-pointer items-center gap-1.5 text-xs font-medium text-slate-700">
+                <input
+                  type="checkbox"
+                  checked={remoteImagesDraft}
+                  onChange={(e) => setRemoteImagesDraft(e.target.checked)}
+                  className="h-4 w-4 accent-blue-600"
+                />
+                开启
+              </label>
+            </div>
+            <p className="text-[11px] text-slate-500">
+              关闭后将在阅读和回复引用中默认拦截外部追踪像素图片，并在需要时按单封手动点击显示。
+            </p>
+          </section>
+
+          {/* 默认个人邮件签名 */}
+          <section className="space-y-2 rounded-lg border border-slate-200 bg-slate-50/70 p-3.5">
+            <div className="flex items-center gap-2 text-sm font-semibold text-slate-800">
+              <FileSignature className="h-4 w-4 text-blue-600" />
+              <span>默认邮件签名（发信时自动插入）</span>
+            </div>
+            <textarea
+              rows={3}
+              value={signatureDraft}
+              onChange={(e) => setSignatureDraft(e.target.value)}
+              placeholder={"例如：\n张三 | 产品经理\n电话：138-0000-0000"}
+              className="w-full resize-none rounded-lg border border-slate-300 bg-white px-3 py-2 text-xs leading-relaxed text-slate-900 outline-none focus:border-blue-600"
+            />
+            <p className="text-[11px] text-slate-500">
+              留空则不插入签名；填写后将在写新邮件、回复或转发时自动附在正文下方。
+            </p>
+          </section>
+
           {/* 本地代理配置 */}
           <section className="space-y-2.5 rounded-lg border border-slate-200 bg-slate-50/70 p-3.5">
             <div className="flex items-center justify-between">

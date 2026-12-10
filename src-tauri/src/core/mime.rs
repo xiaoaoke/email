@@ -25,6 +25,11 @@ pub fn extract_header_meta(
     let msg = parser.parse_headers(raw_header)?;
 
     let (from_name, from_addr) = extract_first_address(&msg);
+    let reply_to = msg
+        .reply_to()
+        .and_then(|a| a.first())
+        .and_then(|a| a.address())
+        .map(String::from);
     let to_list = extract_address_list(msg.to());
     let cc_list = extract_address_list(msg.cc());
     let references = match msg.references() {
@@ -53,6 +58,7 @@ pub fn extract_header_meta(
         subject,
         from_name,
         from_addr,
+        reply_to,
         to_json: serde_json::to_string(&to_list).unwrap_or_else(|_| "[]".into()),
         cc_json: serde_json::to_string(&cc_list).unwrap_or_else(|_| "[]".into()),
         date_ts: msg.date().map(|d| d.to_timestamp()).unwrap_or(0),

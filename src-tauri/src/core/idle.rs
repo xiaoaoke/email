@@ -229,9 +229,21 @@ async fn sync_inbox_once(
     session: &mut imap::ImapSession,
     refresh_flags: bool,
 ) -> anyhow::Result<(usize, Option<String>, Option<String>, Option<String>)> {
-    let inbox_folder = {
+    let inbox_id = {
         let state = app.state::<AppState>();
         match state.db.find_folder_by_role(account_id, "inbox")? {
+            Some(f) => f.id,
+            None => return Ok((0, None, None, None)),
+        }
+    };
+
+    // 按 folder_id 串行化同步，防止与手动同步并发交错写回
+    let lock = imap::folder_sync_lock(inbox_id);
+    let _guard = lock.lock().await;
+
+    let inbox_folder = {
+        let state = app.state::<AppState>();
+        match state.db.get_folder(inbox_id)? {
             Some(f) => f,
             None => return Ok((0, None, None, None)),
         }
@@ -248,6 +260,8 @@ async fn sync_inbox_once(
     let inserted = state.db.commit_synced_headers(
         account_id,
         inbox_folder.id,
+        inbox_folder.uid_validity,
+        inbox_folder.last_synced_uid,
         sync_res.uid_validity,
         sync_res.reset_folder,
         sync_res.new_last_uid,
@@ -257,10 +271,36 @@ async fn sync_inbox_once(
     if refresh_flags && !sync_res.reset_folder {
         if let Ok(Some((min_uid, max_uid, _))) = state.db.get_folder_uid_bounds(inbox_folder.id) {
             let flag_min = max_uid.saturating_sub(80).max(min_uid);
-            if let Ok(flags) =
-                imap::fetch_recent_flags(session, &inbox_folder.remote_name, flag_min, max_uid).await
+            if let Ok(flags) = imap::fetch_recent_flags(
+                session,
+                &inbox_folder.remote_name,
+                sync_res.uid_validity,
+                flag_min,
+                max_uid,
+            )
+            .await
             {
-                let _ = state.db.sync_remote_flags(inbox_folder.id, &flags);
+                if let Ok(removed) =
+                    state
+                        .db
+                        .sync_remote_flags(inbox_folder.id, flag_min, max_uid, &flags)
+                {
+                    // 如果另一端删/移走了邮件，静默通知前端刷新列表（new_count = 0 不弹新邮件提醒）
+                    if removed > 0 && inserted == 0 {
+                        let _ = app.emit(
+                            "mail-updated",
+                            MailUpdatedPayload {
+                                account_id: account_id.to_string(),
+                                account_email: String::new(),
+                                account_name: String::new(),
+                                new_messages: 0,
+                                latest_from: None,
+                                latest_from_addr: None,
+                                latest_subject: None,
+                            },
+                        );
+                    }
+                }
             }
         }
     }

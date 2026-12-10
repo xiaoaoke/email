@@ -1,3 +1,4 @@
+use crate::core::proxy;
 use crate::storage::db::Account;
 use anyhow::{anyhow, Context, Result};
 use lettre::message::{Attachment, Mailbox, MultiPart, SinglePart};
@@ -7,11 +8,13 @@ use lettre::{AsyncSmtpTransport, AsyncTransport, Message, Tokio1Executor};
 use std::path::Path;
 use std::time::Duration;
 use tokio::fs;
+use tokio::net::TcpListener;
 
 #[derive(Debug, Clone)]
 pub struct OutgoingEmail {
     pub to: Vec<String>,
     pub cc: Vec<String>,
+    pub bcc: Vec<String>,
     pub subject: String,
     pub text_plain: String,
     pub text_html: Option<String>,
@@ -20,7 +23,12 @@ pub struct OutgoingEmail {
     pub attachment_paths: Vec<String>,
 }
 
-pub async fn send_email(account: &Account, password: &str, mail: &OutgoingEmail) -> Result<()> {
+pub async fn send_email(
+    account: &Account,
+    password: &str,
+    mail: &OutgoingEmail,
+    proxy_cfg: Option<&proxy::ProxyConfig>,
+) -> Result<()> {
     if mail.to.is_empty() {
         return Err(anyhow!("请至少填写一个收件人地址"));
     }
@@ -66,6 +74,17 @@ pub async fn send_email(account: &Account, password: &str, mail: &OutgoingEmail)
             .parse::<Mailbox>()
             .with_context(|| format!("抄送地址格式无效: {trimmed}"))?;
         builder = builder.cc(mbox);
+    }
+
+    for addr in &mail.bcc {
+        let trimmed = addr.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let mbox = trimmed
+            .parse::<Mailbox>()
+            .with_context(|| format!("密送地址格式无效: {trimmed}"))?;
+        builder = builder.bcc(mbox);
     }
 
     if let Some(ref reply_to) = mail.in_reply_to {
@@ -129,9 +148,34 @@ pub async fn send_email(account: &Account, password: &str, mail: &OutgoingEmail)
     };
 
     let creds = Credentials::new(account.email.clone(), password.to_string());
+
+    // 若启用了本地代理，则通过本地临时 TCP 转发器走代理隧道（同时保持真实 SMTP 域名 TLS SNI 与证书校验）
+    let use_proxy = proxy_cfg
+        .map(|p| p.enabled && !p.url.trim().is_empty())
+        .unwrap_or(false);
+
+    let (connect_host, connect_port, _relay_guard) = if use_proxy {
+        let upstream = proxy::connect_tcp(&account.smtp_host, account.smtp_port, proxy_cfg)
+            .await
+            .context("通过代理连接 SMTP 服务器失败")?;
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .context("创建本地 SMTP 代理转发端口失败")?;
+        let local_port = listener.local_addr()?.port();
+        let handle = tokio::spawn(async move {
+            if let Ok((mut client_stream, _)) = listener.accept().await {
+                let mut upstream = upstream;
+                let _ = tokio::io::copy_bidirectional(&mut client_stream, &mut upstream).await;
+            }
+        });
+        ("127.0.0.1".to_string(), local_port, Some(handle))
+    } else {
+        (account.smtp_host.clone(), account.smtp_port, None)
+    };
+
     let mut mailer_builder =
-        AsyncSmtpTransport::<Tokio1Executor>::builder_dangerous(&account.smtp_host)
-            .port(account.smtp_port)
+        AsyncSmtpTransport::<Tokio1Executor>::builder_dangerous(&connect_host)
+            .port(connect_port)
             .tls(tls_mode)
             .credentials(creds)
             .timeout(Some(Duration::from_secs(20)));

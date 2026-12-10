@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import {
   CheckCircle2,
   ExternalLink,
@@ -13,6 +13,7 @@ import {
   addOAuthAccount,
   detectProvider,
   testAccountConnection,
+  updateAccount,
   type Account,
   type AccountInput,
   type ProviderPreset,
@@ -20,17 +21,22 @@ import {
 
 interface AddAccountModalProps {
   open: boolean;
+  editingAccount?: Account | null;
   onClose: () => void;
   onAdded: (account: Account) => void;
+  onUpdated?: (account: Account) => void;
   onOpenSettings: () => void;
 }
 
 export default function AddAccountModal({
   open,
+  editingAccount = null,
   onClose,
   onAdded,
+  onUpdated,
   onOpenSettings,
 }: AddAccountModalProps) {
+  const isEditing = Boolean(editingAccount);
   const [email, setEmail] = useState("");
   const [displayName, setDisplayName] = useState("");
   const [password, setPassword] = useState("");
@@ -45,8 +51,41 @@ export default function AddAccountModal({
 
   const [testing, setTesting] = useState(false);
   const [submitting, setSubmitting] = useState(false);
+  const [detecting, setDetecting] = useState(false);
   const [testSuccess, setTestSuccess] = useState<string | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
+  const detectSeqRef = useRef(0);
+
+  useEffect(() => {
+    if (!open) return;
+    setErrorMsg(null);
+    setTestSuccess(null);
+    if (editingAccount) {
+      setEmail(editingAccount.email);
+      setDisplayName(editingAccount.displayName);
+      setPassword("");
+      setProviderId(editingAccount.providerId);
+      setImapHost(editingAccount.imapHost);
+      setImapPort(editingAccount.imapPort);
+      setSmtpHost(editingAccount.smtpHost);
+      setSmtpPort(editingAccount.smtpPort);
+      setAuthMode(editingAccount.authType === "oauth2" ? "oauth2" : "password");
+      setPreset(null);
+      setShowAdvanced(true);
+    } else {
+      setEmail("");
+      setDisplayName("");
+      setPassword("");
+      setProviderId("custom");
+      setImapHost("");
+      setImapPort(993);
+      setSmtpHost("");
+      setSmtpPort(465);
+      setAuthMode("password");
+      setPreset(null);
+      setShowAdvanced(false);
+    }
+  }, [open, editingAccount]);
 
   useEffect(() => {
     if (!open) return;
@@ -58,34 +97,51 @@ export default function AddAccountModal({
   }, [open, submitting, onClose]);
 
   useEffect(() => {
+    if (isEditing) return;
+    const seq = ++detectSeqRef.current;
     if (!email.includes("@")) {
+      setDetecting(false);
       setPreset(null);
       setAuthMode("password");
       return;
     }
+    // 邮箱地址变化时立即使旧识别结果失效，识别完成前禁止测试和提交
+    setDetecting(true);
     const timer = setTimeout(() => {
-      void detectProvider(email).then((matched) => {
-        setPreset(matched);
-        if (matched) {
-          setProviderId(matched.id);
-          setImapHost(matched.imapHost);
-          setImapPort(matched.imapPort);
-          setSmtpHost(matched.smtpHost);
-          setSmtpPort(matched.smtpPort);
-          if (matched.oauthOnly) {
-            setAuthMode("oauth2");
-          } else if (!matched.supportsOauth2) {
+      void detectProvider(email)
+        .then((matched) => {
+          if (seq !== detectSeqRef.current) return;
+          setPreset(matched);
+          if (matched) {
+            setProviderId(matched.id);
+            setImapHost(matched.imapHost);
+            setImapPort(matched.imapPort);
+            setSmtpHost(matched.smtpHost);
+            setSmtpPort(matched.smtpPort);
+            if (matched.oauthOnly) {
+              setAuthMode("oauth2");
+            } else if (!matched.supportsOauth2) {
+              setAuthMode("password");
+            }
+          } else {
+            // 切换到未知自定义域名时必须清空旧服务商主机，防止把新邮箱凭据发往旧服务器
+            setProviderId("custom");
             setAuthMode("password");
+            setImapHost("");
+            setSmtpHost("");
+            setImapPort(993);
+            setSmtpPort(465);
+            setShowAdvanced(true);
           }
-        } else {
-          setProviderId("custom");
-          setAuthMode("password");
-          setShowAdvanced(true);
-        }
-      });
+        })
+        .finally(() => {
+          if (seq === detectSeqRef.current) {
+            setDetecting(false);
+          }
+        });
     }, 150);
     return () => clearTimeout(timer);
-  }, [email]);
+  }, [email, isEditing]);
 
   if (!open) return null;
 
@@ -148,14 +204,42 @@ export default function AddAccountModal({
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
+    setErrorMsg(null);
+    setTestSuccess(null);
+
+    if (isEditing && editingAccount) {
+      if (!imapHost.trim() || !smtpHost.trim()) {
+        setErrorMsg("请填写完整的 IMAP 和 SMTP 服务器地址。");
+        return;
+      }
+      setSubmitting(true);
+      try {
+        const updated = await updateAccount({
+          accountId: editingAccount.id,
+          displayName: displayName.trim() || editingAccount.email,
+          imapHost: imapHost.trim(),
+          imapPort: Number(imapPort) || 993,
+          smtpHost: smtpHost.trim(),
+          smtpPort: Number(smtpPort) || 465,
+          useSsl: true,
+          password: password.trim() ? password.trim() : null,
+        });
+        onUpdated?.(updated);
+        onClose();
+      } catch (err) {
+        setErrorMsg(String(err));
+      } finally {
+        setSubmitting(false);
+      }
+      return;
+    }
+
     if (authMode === "oauth2") {
       await handleOAuthLogin();
       return;
     }
-    setErrorMsg(null);
-    setTestSuccess(null);
-    if (!email.trim() || !imapHost.trim() || !password) {
-      setErrorMsg("请先填写完整的邮箱地址、服务器信息与授权码。");
+    if (!email.trim() || !imapHost.trim() || !smtpHost.trim() || !password) {
+      setErrorMsg("请先填写完整的邮箱地址、IMAP/SMTP 服务器信息与授权码。");
       return;
     }
     setSubmitting(true);
@@ -187,7 +271,7 @@ export default function AddAccountModal({
             id="add-account-title"
             className="text-base font-semibold text-slate-900"
           >
-            添加邮箱账号
+            {isEditing ? "编辑邮箱账号配置" : "添加邮箱账号"}
           </h2>
           <div className="flex items-center gap-1">
             <button
@@ -223,11 +307,12 @@ export default function AddAccountModal({
               id="acc-email"
               type="email"
               required
-              autoFocus
+              autoFocus={!isEditing}
+              disabled={isEditing}
               value={email}
               onChange={(e) => setEmail(e.target.value)}
               placeholder="支持 QQ / 163 / 126 / Gmail / Outlook / iCloud / Yahoo"
-              className="mt-1.5 w-full rounded-lg border border-slate-300 px-3 py-2 text-sm text-slate-900 outline-none transition focus:border-blue-600 focus:ring-2 focus:ring-blue-100"
+              className="mt-1.5 w-full rounded-lg border border-slate-300 px-3 py-2 text-sm text-slate-900 outline-none transition focus:border-blue-600 focus:ring-2 focus:ring-blue-100 disabled:bg-slate-100 disabled:text-slate-500"
             />
           </div>
 
@@ -279,15 +364,19 @@ export default function AddAccountModal({
                 htmlFor="acc-password"
                 className="block text-sm font-medium text-slate-700"
               >
-                授权码 / 应用专用密码
+                {isEditing ? "新授权码 / 应用专用密码（留空则保持不变）" : "授权码 / 应用专用密码"}
               </label>
               <input
                 id="acc-password"
                 type="password"
-                required
+                required={!isEditing}
                 value={password}
                 onChange={(e) => setPassword(e.target.value)}
-                placeholder="请粘贴邮箱 IMAP 授权码或应用专用密码"
+                placeholder={
+                  isEditing
+                    ? "若无需更换授权码请留空；粘贴新授权码后将自动校验连接"
+                    : "请粘贴邮箱 IMAP 授权码或应用专用密码"
+                }
                 className="mt-1.5 w-full rounded-lg border border-slate-300 px-3 py-2 text-sm text-slate-900 outline-none transition focus:border-blue-600 focus:ring-2 focus:ring-blue-100"
               />
               <p className="mt-1 flex items-center gap-1 text-xs text-slate-500">
@@ -326,7 +415,7 @@ export default function AddAccountModal({
             />
           </div>
 
-          {authMode === "password" && (
+          {(authMode === "password" || isEditing) && (
             <div>
               <button
                 type="button"
@@ -428,7 +517,7 @@ export default function AddAccountModal({
               <button
                 type="button"
                 onClick={() => void handleTest()}
-                disabled={testing || submitting}
+                disabled={testing || submitting || detecting}
                 className="inline-flex cursor-pointer items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3.5 py-2 text-sm font-medium text-slate-700 transition hover:bg-slate-50 disabled:cursor-not-allowed disabled:opacity-60"
               >
                 {testing && <Loader2 className="h-4 w-4 animate-spin" />}
@@ -451,7 +540,7 @@ export default function AddAccountModal({
               </button>
               <button
                 type="submit"
-                disabled={submitting || testing}
+                disabled={submitting || testing || detecting}
                 className="inline-flex cursor-pointer items-center gap-1.5 rounded-lg bg-blue-600 px-4 py-2 text-sm font-medium text-white shadow-xs transition hover:bg-blue-700 disabled:cursor-not-allowed disabled:opacity-60"
               >
                 {submitting ? (
@@ -460,12 +549,16 @@ export default function AddAccountModal({
                   <ExternalLink className="h-4 w-4" />
                 ) : null}
                 {submitting
-                  ? authMode === "oauth2"
-                    ? "等待浏览器授权..."
-                    : "连接并同步中..."
-                  : authMode === "oauth2"
-                    ? "浏览器 OAuth2 登录"
-                    : "添加并同步"}
+                  ? isEditing
+                    ? "正在校验并保存..."
+                    : authMode === "oauth2"
+                      ? "等待浏览器授权..."
+                      : "连接并同步中..."
+                  : isEditing
+                    ? "保存修改"
+                    : authMode === "oauth2"
+                      ? "浏览器 OAuth2 登录"
+                      : "添加并同步"}
               </button>
             </div>
           </div>

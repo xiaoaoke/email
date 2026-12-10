@@ -98,6 +98,7 @@ export interface MessageDetail {
   subject: string;
   fromName: string;
   fromAddr: string;
+  replyTo: string | null;
   to: string[];
   cc: string[];
   dateTs: number;
@@ -141,12 +142,61 @@ export interface SendEmailInput {
   accountId: string;
   to: string[];
   cc: string[];
+  bcc: string[];
   subject: string;
   textPlain: string;
   textHtml: string | null;
   inReplyTo: string | null;
   references: string | null;
   attachmentPaths: string[];
+}
+
+export interface UpdateAccountInput {
+  accountId: string;
+  displayName: string;
+  imapHost: string;
+  imapPort: number;
+  smtpHost: string;
+  smtpPort: number;
+  useSsl: boolean;
+  password?: string | null;
+}
+
+export interface LocalDraft {
+  id: string;
+  accountId: string;
+  mode: string;
+  toText: string;
+  ccText: string;
+  bccText: string;
+  subject: string;
+  bodyHtml: string;
+  bodyPlain: string;
+  attachments: string[];
+  quotedHtml: string | null;
+  quotedPlain: string | null;
+  quotedMetaJson: string | null;
+  inReplyTo: string | null;
+  referencesHeader: string | null;
+  updatedAt: number;
+}
+
+export interface SaveDraftInput {
+  id?: string | null;
+  accountId: string;
+  mode: string;
+  toText: string;
+  ccText: string;
+  bccText: string;
+  subject: string;
+  bodyHtml: string;
+  bodyPlain: string;
+  attachments: string[];
+  quotedHtml?: string | null;
+  quotedPlain?: string | null;
+  quotedMetaJson?: string | null;
+  inReplyTo?: string | null;
+  referencesHeader?: string | null;
 }
 
 export function isTauriRuntime(): boolean {
@@ -189,6 +239,8 @@ export const saveNetworkOAuthSettings = (settings: NetworkOAuthSettings) =>
 export const listAccounts = () => invoke<Account[]>("list_accounts");
 export const renameAccount = (accountId: string, displayName: string) =>
   invoke<void>("rename_account", { accountId, displayName });
+export const updateAccount = (input: UpdateAccountInput) =>
+  invoke<Account>("update_account", { input });
 export const reorderAccounts = (accountIds: string[]) =>
   invoke<void>("reorder_accounts", { accountIds });
 export const deleteAccount = (accountId: string) =>
@@ -236,11 +288,43 @@ export const setMessageFlagged = (messageId: number, isFlagged: boolean) =>
 export const sendEmail = (input: SendEmailInput) =>
   invoke<string>("send_email", { input });
 
-export const deleteMessage = (messageId: number) =>
-  invoke<void>("delete_message", { messageId });
+export const deleteMessage = (messageId: number, allowPermanent = false) =>
+  invoke<void>("delete_message", { messageId, allowPermanent });
 
 export const moveMessage = (messageId: number, targetFolderId: number) =>
   invoke<void>("move_message", { messageId, targetFolderId });
+
+export const batchSetSeen = (messageIds: number[], isSeen: boolean) =>
+  invoke<number>("batch_set_seen", { messageIds, isSeen });
+
+export const markAllSeen = (params: {
+  scope: "unified_inbox" | "starred" | "folder" | "account_inbox";
+  accountId?: string;
+  folderId?: number;
+}) =>
+  invoke<number>("mark_all_seen", {
+    scope: params.scope,
+    accountId: params.accountId ?? null,
+    folderId: params.folderId ?? null,
+  });
+
+export const batchDeleteMessages = (
+  messageIds: number[],
+  allowPermanent = false
+) => invoke<number>("batch_delete_messages", { messageIds, allowPermanent });
+
+export const batchMoveMessages = (
+  messageIds: number[],
+  targetFolderId: number
+) => invoke<number>("batch_move_messages", { messageIds, targetFolderId });
+
+export const saveDraft = (input: SaveDraftInput) =>
+  invoke<LocalDraft>("save_draft", { input });
+
+export const listDrafts = () => invoke<LocalDraft[]>("list_drafts");
+
+export const deleteDraft = (draftId: string) =>
+  invoke<void>("delete_draft", { draftId });
 
 export const openAttachment = (attachmentId: number) =>
   invoke<void>("open_attachment", { attachmentId });

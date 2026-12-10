@@ -3,6 +3,8 @@ import { useVirtualizer } from "@tanstack/react-virtual";
 import { listen } from "@tauri-apps/api/event";
 import { save as saveFileDialog } from "@tauri-apps/plugin-dialog";
 import {
+  CheckCheck,
+  CheckSquare,
   ChevronDown,
   ChevronRight,
   Download,
@@ -12,6 +14,7 @@ import {
   Inbox,
   Loader2,
   Mail,
+  MailOpen,
   Paperclip,
   Pencil,
   PenSquare,
@@ -21,21 +24,28 @@ import {
   Send,
   Settings,
   ShieldAlert,
+  SlidersHorizontal,
+  Square,
   Star,
   Trash2,
   X,
 } from "lucide-react";
 import {
+  batchDeleteMessages,
+  batchSetSeen,
   deleteAccount,
+  deleteDraft,
   deleteMessage,
   getMessageDetail,
   isTauriRuntime,
   listAccounts,
   listAllAttachments,
+  listDrafts,
   listFolders,
   listMessages,
   listThreadMessages,
   loadOlderMessages,
+  markAllSeen,
   moveMessage,
   openAttachment,
   renameAccount,
@@ -48,6 +58,7 @@ import {
   type Account,
   type AttachmentListItem,
   type Folder,
+  type LocalDraft,
   type MessageDetail,
   type MessageSummary,
   type ThreadItem,
@@ -61,6 +72,7 @@ import { formatDateTime } from "./utils/mailHtml";
 type ViewTarget =
   | { scope: "all_inboxes"; title: string }
   | { scope: "flagged"; title: string }
+  | { scope: "drafts"; title: string }
   | { scope: "attachments"; title: string }
   | {
       scope: "folder";
@@ -116,10 +128,17 @@ export default function App() {
   const [allAttachments, setAllAttachments] = useState<AttachmentListItem[]>(
     []
   );
+  const [drafts, setDrafts] = useState<LocalDraft[]>([]);
   const [view, setView] = useState<ViewTarget>({
     scope: "all_inboxes",
     title: "所有收件箱",
   });
+  const [listFilter, setListFilter] = useState<"all" | "unread" | "attachments">(
+    "all"
+  );
+  const [multiSelectMode, setMultiSelectMode] = useState(false);
+  const [selectedIds, setSelectedIds] = useState<Set<number>>(new Set());
+  const [batchBusy, setBatchBusy] = useState(false);
 
   const [searchQuery, setSearchQuery] = useState("");
   const [searching, setSearching] = useState(false);
@@ -152,9 +171,49 @@ export default function App() {
     }
   }, []);
   const [addOpen, setAddOpen] = useState(false);
+  const [editingConfigAccount, setEditingConfigAccount] =
+    useState<Account | null>(null);
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [composeOpen, setComposeOpen] = useState(false);
   const [composeDraft, setComposeDraft] = useState<ComposeDraft | null>(null);
+  const [listLimit, setListLimit] = useState(300);
+  const [autoLoadRemoteImages, setAutoLoadRemoteImages] = useState<boolean>(
+    () => {
+      try {
+        const raw = localStorage.getItem("hubmail_auto_load_remote_images");
+        return raw === "true";
+      } catch {
+        return false;
+      }
+    }
+  );
+  const [mailSignature, setMailSignature] = useState<string>(() => {
+    try {
+      return localStorage.getItem("hubmail_mail_signature") ?? "";
+    } catch {
+      return "";
+    }
+  });
+  const detailRequestSeqRef = useRef(0);
+  const listRequestSeqRef = useRef(0);
+
+  const handleChangeAutoLoadRemoteImages = (next: boolean) => {
+    setAutoLoadRemoteImages(next);
+    try {
+      localStorage.setItem("hubmail_auto_load_remote_images", String(next));
+    } catch {
+      // 忽略存储异常
+    }
+  };
+
+  const handleChangeMailSignature = (next: string) => {
+    setMailSignature(next);
+    try {
+      localStorage.setItem("hubmail_mail_signature", next);
+    } catch {
+      // 忽略存储异常
+    }
+  };
   const [collapsedAccounts, setCollapsedAccounts] = useState<
     Record<string, boolean>
   >(() => {
@@ -357,10 +416,20 @@ export default function App() {
     });
   };
 
+  const displayedMessages = useMemo(() => {
+    if (listFilter === "unread") {
+      return messages.filter((m) => !m.isSeen);
+    }
+    if (listFilter === "attachments") {
+      return messages.filter((m) => m.hasAttachments);
+    }
+    return messages;
+  }, [messages, listFilter]);
+
   const listParentRef = useRef<HTMLDivElement>(null);
 
   const rowVirtualizer = useVirtualizer({
-    count: messages.length,
+    count: displayedMessages.length,
     getScrollElement: () => listParentRef.current,
     estimateSize: () => 86,
     overscan: 8,
@@ -373,32 +442,76 @@ export default function App() {
     }, 3500);
   }, []);
 
+  const refreshDrafts = useCallback(async () => {
+    if (!isTauriRuntime()) return;
+    try {
+      const list = await listDrafts();
+      setDrafts(list);
+    } catch {
+      // 忽略草稿读取异常
+    }
+  }, []);
+
   const refreshSidebar = useCallback(async () => {
     if (!isTauriRuntime()) return;
     const [accs, flds] = await Promise.all([listAccounts(), listFolders()]);
     setAccounts(accs);
     setFolders(flds);
-  }, []);
+    void refreshDrafts();
+  }, [refreshDrafts]);
 
-  const refreshMessages = useCallback(async (target: ViewTarget) => {
-    if (!isTauriRuntime()) return;
-    if (target.scope === "attachments") {
-      const atts = await listAllAttachments(200);
-      setAllAttachments(atts);
-      return;
-    }
-    const list = await listMessages(
-      target.scope === "folder"
-        ? {
-            scope: "folder",
-            accountId: target.accountId,
-            folderId: target.folderId,
-            limit: 300,
-          }
-        : { scope: target.scope, limit: 300 }
-    );
-    setMessages(list);
-  }, []);
+  const refreshMessages = useCallback(
+    async (target: ViewTarget, customLimit?: number): Promise<number> => {
+      if (!isTauriRuntime()) return 0;
+      const reqSeq = ++listRequestSeqRef.current;
+      if (target.scope === "attachments") {
+        const atts = await listAllAttachments(200);
+        if (reqSeq !== listRequestSeqRef.current) return 0;
+        setAllAttachments(atts);
+        return atts.length;
+      }
+      if (target.scope === "drafts") {
+        await refreshDrafts();
+        return 0;
+      }
+      const effectiveLimit = customLimit ?? listLimit;
+      const list = await listMessages(
+        target.scope === "folder"
+          ? {
+              scope: "folder",
+              accountId: target.accountId,
+              folderId: target.folderId,
+              limit: effectiveLimit,
+            }
+          : { scope: target.scope, limit: effectiveLimit }
+      );
+      if (reqSeq !== listRequestSeqRef.current) return 0;
+      setMessages(list);
+      return list.length;
+    },
+    [listLimit, refreshDrafts]
+  );
+
+  useEffect(() => {
+    setListLimit(300);
+    setMultiSelectMode(false);
+    setSelectedIds(new Set());
+  }, [view]);
+
+  // 筛选条件或搜索范围变化时自动清理不可见选中项，防止批量操作误伤隐藏邮件
+  useEffect(() => {
+    setSelectedIds((prev) => {
+      if (prev.size === 0) return prev;
+      const visible = new Set(displayedMessages.map((m) => m.id));
+      let changed = false;
+      const next = new Set<number>();
+      for (const id of prev) {
+        if (visible.has(id)) next.add(id);
+        else changed = true;
+      }
+      return changed ? next : prev;
+    });
+  }, [displayedMessages]);
 
   useEffect(() => {
     void refreshSidebar();
@@ -429,15 +542,26 @@ export default function App() {
       return;
     }
     setSearching(true);
+    const reqSeq = ++listRequestSeqRef.current;
     const timer = setTimeout(() => {
       void searchMessages(
         q,
         view.scope === "folder" ? view.accountId : undefined,
         100
       )
-        .then((res) => setMessages(res))
-        .catch((err) => showToast(`搜索失败：${String(err)}`))
-        .finally(() => setSearching(false));
+        .then((res) => {
+          if (reqSeq !== listRequestSeqRef.current) return;
+          setMessages(res);
+        })
+        .catch((err) => {
+          if (reqSeq !== listRequestSeqRef.current) return;
+          showToast(`搜索失败：${String(err)}`);
+        })
+        .finally(() => {
+          if (reqSeq === listRequestSeqRef.current) {
+            setSearching(false);
+          }
+        });
     }, 220);
     return () => clearTimeout(timer);
   }, [searchQuery, view, showToast]);
@@ -538,6 +662,7 @@ export default function App() {
 
   const loadMessageById = useCallback(
     async (messageId: number, markReadInList = true) => {
+      const reqId = ++detailRequestSeqRef.current;
       setSelectedId(messageId);
       setDetailError(null);
       setDetailLoading(true);
@@ -546,6 +671,8 @@ export default function App() {
           getMessageDetail(messageId),
           listThreadMessages(messageId),
         ]);
+        // 丢弃过期请求响应，防止快速切换邮件时慢响应覆盖当前阅读区
+        if (detailRequestSeqRef.current !== reqId) return;
         setDetail(d);
         setThreadItems(thread);
         if (markReadInList) {
@@ -553,14 +680,16 @@ export default function App() {
             prev.map((m) => (m.id === messageId ? { ...m, isSeen: true } : m))
           );
           void refreshSidebar();
-          if (!searchQuery.trim()) void refreshMessages(view);
         }
       } catch (err) {
+        if (detailRequestSeqRef.current !== reqId) return;
         setDetail(null);
         setThreadItems([]);
         setDetailError(String(err));
       } finally {
-        setDetailLoading(false);
+        if (detailRequestSeqRef.current === reqId) {
+          setDetailLoading(false);
+        }
       }
     },
     [refreshSidebar, refreshMessages, view, searchQuery]
@@ -618,12 +747,19 @@ export default function App() {
     if (view.scope !== "folder" || loadingOlder) return;
     setLoadingOlder(true);
     try {
+      const prevCount = messages.length;
+      const nextLimit = listLimit + 100;
+      setListLimit(nextLimit);
       const added = await loadOlderMessages(view.folderId, 50);
       await refreshSidebar();
-      await refreshMessages(view);
-      showToast(
-        added > 0 ? `已向前加载 ${added} 封更早邮件` : "没有更早的历史邮件了"
-      );
+      const latestCount = await refreshMessages(view, nextLimit);
+      if (added > 0) {
+        showToast(`已从服务器向前加载 ${added} 封更早邮件`);
+      } else if (latestCount > prevCount) {
+        showToast(`已展开更多本地历史邮件（当前共显示 ${latestCount} 封）`);
+      } else {
+        showToast("已展示全部本地及服务端历史邮件");
+      }
     } catch (err) {
       showToast(`加载历史邮件失败：${String(err)}`);
     } finally {
@@ -635,16 +771,17 @@ export default function App() {
     const subj = d.subject.toLowerCase().startsWith("re:")
       ? d.subject
       : `Re: ${d.subject}`;
+    const replyTarget = d.replyTo || d.fromAddr;
     const ownEmail =
       accounts.find((a) => a.id === d.accountId)?.email.toLowerCase() ?? "";
-    const fromLower = d.fromAddr.toLowerCase();
+    const targetLower = replyTarget.toLowerCase();
     const ccList = replyAll
       ? Array.from(
           new Set(
             [...d.to, ...d.cc].filter((addr) => {
               const lower = addr.toLowerCase();
               return (
-                (!fromLower || !lower.includes(fromLower)) &&
+                (!targetLower || !lower.includes(targetLower)) &&
                 (!ownEmail || !lower.includes(ownEmail))
               );
             })
@@ -654,7 +791,7 @@ export default function App() {
     setComposeDraft({
       mode: replyAll ? "reply_all" : "reply",
       accountId: d.accountId,
-      to: d.fromAddr,
+      to: replyTarget,
       cc: ccList,
       subject: subj,
       initialText: "",
@@ -676,12 +813,19 @@ export default function App() {
     const subj = d.subject.toLowerCase().startsWith("fwd:")
       ? d.subject
       : `Fwd: ${d.subject}`;
+    const cachedPaths = d.attachments
+      .map((a) => a.savedPath)
+      .filter((p): p is string => Boolean(p && p.trim()));
+    const uncachedNames = d.attachments
+      .filter((a) => !a.savedPath)
+      .map((a) => a.filename);
     setComposeDraft({
       mode: "forward",
       accountId: d.accountId,
       to: "",
       subject: subj,
       initialText: "",
+      initialAttachments: cachedPaths,
       quotedHtml: d.textHtml,
       quotedPlain: extractQuoteBody(d),
       quotedMeta: {
@@ -690,13 +834,196 @@ export default function App() {
         date: formatDateTime(d.dateTs),
         subject: d.subject,
       },
+      forwardAttachmentsHint:
+        uncachedNames.length > 0
+          ? `原邮件中以下附件未缓存，未能自动带入：${uncachedNames.join("、")}。`
+          : cachedPaths.length > 0
+            ? `已自动附带原邮件的 ${cachedPaths.length} 个附件（可在底部附件栏按需移除）。`
+            : null,
     });
     setComposeOpen(true);
   };
 
+  const handleOpenDraft = (d: LocalDraft) => {
+    const mode =
+      d.mode === "reply" || d.mode === "reply_all" || d.mode === "forward"
+        ? d.mode
+        : "new";
+    let quotedMeta: ComposeDraft["quotedMeta"] = null;
+    if (d.quotedMetaJson) {
+      try {
+        quotedMeta = JSON.parse(d.quotedMetaJson) as ComposeDraft["quotedMeta"];
+      } catch {
+        quotedMeta = null;
+      }
+    }
+    setComposeDraft({
+      draftId: d.id,
+      mode,
+      accountId: d.accountId || accounts[0]?.id,
+      to: d.toText,
+      cc: d.ccText,
+      bcc: d.bccText,
+      subject: d.subject,
+      initialHtml: d.bodyHtml || null,
+      initialText: d.bodyPlain,
+      initialAttachments: d.attachments,
+      quotedHtml: d.quotedHtml,
+      quotedPlain: d.quotedPlain,
+      quotedMeta,
+      inReplyTo: d.inReplyTo,
+      references: d.referencesHeader,
+    });
+    setComposeOpen(true);
+  };
+
+  const handleDeleteDraftItem = async (draftId: string) => {
+    try {
+      await deleteDraft(draftId);
+      setDrafts((prev) => prev.filter((d) => d.id !== draftId));
+      showToast("草稿已删除");
+    } catch (err) {
+      showToast(`删除草稿失败：${String(err)}`);
+    }
+  };
+
+  const handleMarkAllSeen = async () => {
+    if (view.scope === "attachments" || view.scope === "drafts") return;
+    setBatchBusy(true);
+    try {
+      // 在搜索或筛选视图下，仅将当前可见结果中的未读邮件标为已读，避免误操作隐藏邮件
+      if (searchQuery.trim() || listFilter !== "all") {
+        const visibleUnreadIds = displayedMessages
+          .filter((m) => !m.isSeen)
+          .map((m) => m.id);
+        if (visibleUnreadIds.length === 0) {
+          showToast("当前结果中没有未读邮件");
+          return;
+        }
+        await batchSetSeen(visibleUnreadIds, true);
+        const idSet = new Set(visibleUnreadIds);
+        setMessages((prev) =>
+          prev.map((m) => (idSet.has(m.id) ? { ...m, isSeen: true } : m))
+        );
+        await refreshSidebar();
+        showToast(`已将当前结果中的 ${visibleUnreadIds.length} 封未读邮件标为已读`);
+        return;
+      }
+
+      const apiScope =
+        view.scope === "all_inboxes"
+          ? "unified_inbox"
+          : view.scope === "flagged"
+            ? "starred"
+            : "folder";
+      const count = await markAllSeen({
+        scope: apiScope,
+        accountId: view.scope === "folder" ? view.accountId : undefined,
+        folderId: view.scope === "folder" ? view.folderId : undefined,
+      });
+      if (count === 0) {
+        showToast("当前视图没有未读邮件");
+      } else {
+        setMessages((prev) => prev.map((m) => ({ ...m, isSeen: true })));
+        await refreshSidebar();
+        showToast(`已将 ${count} 封未读邮件全部标为已读`);
+      }
+    } catch (err) {
+      showToast(`全部标为已读失败：${String(err)}`);
+    } finally {
+      setBatchBusy(false);
+    }
+  };
+
+  const toggleSelectMessageId = (id: number) => {
+    setSelectedIds((prev) => {
+      const next = new Set(prev);
+      if (next.has(id)) next.delete(id);
+      else next.add(id);
+      return next;
+    });
+  };
+
+  const handleBatchSeen = async (isSeen: boolean) => {
+    const visible = new Set(displayedMessages.map((m) => m.id));
+    const ids = Array.from(selectedIds).filter((id) => visible.has(id));
+    if (ids.length === 0) return;
+    setBatchBusy(true);
+    try {
+      await batchSetSeen(ids, isSeen);
+      const idSet = new Set(ids);
+      setMessages((prev) =>
+        prev.map((m) => (idSet.has(m.id) ? { ...m, isSeen } : m))
+      );
+      if (detail && idSet.has(detail.id)) {
+        setDetail((prev) => (prev ? { ...prev, isSeen } : prev));
+      }
+      await refreshSidebar();
+      showToast(`已批量将 ${ids.length} 封邮件标为${isSeen ? "已读" : "未读"}`);
+      setSelectedIds(new Set());
+      setMultiSelectMode(false);
+    } catch (err) {
+      showToast(`批量更新状态失败：${String(err)}`);
+    } finally {
+      setBatchBusy(false);
+    }
+  };
+
+  const handleBatchDelete = async () => {
+    const visible = new Set(displayedMessages.map((m) => m.id));
+    const ids = Array.from(selectedIds).filter((id) => visible.has(id));
+    if (ids.length === 0) return;
+    if (!window.confirm(`确定要删除选中的 ${ids.length} 封邮件吗？`)) return;
+    setBatchBusy(true);
+    try {
+      await batchDeleteMessages(ids, false);
+      const idSet = new Set(ids);
+      setMessages((prev) => prev.filter((m) => !idSet.has(m.id)));
+      if (selectedId && idSet.has(selectedId)) {
+        setSelectedId(null);
+        setDetail(null);
+        setThreadItems([]);
+      }
+      await refreshSidebar();
+      showToast(`已批量删除 ${ids.length} 封邮件`);
+      setSelectedIds(new Set());
+      setMultiSelectMode(false);
+    } catch (err) {
+      const errText = String(err);
+      if (errText.includes("TRASH_NOT_FOUND")) {
+        if (
+          window.confirm(
+            "部分邮箱未识别到「已删除」文件夹，继续操作将从服务器永久删除选中邮件且无法恢复，确定永久删除吗？"
+          )
+        ) {
+          try {
+            await batchDeleteMessages(ids, true);
+            const idSet = new Set(ids);
+            setMessages((prev) => prev.filter((m) => !idSet.has(m.id)));
+            if (selectedId && idSet.has(selectedId)) {
+              setSelectedId(null);
+              setDetail(null);
+              setThreadItems([]);
+            }
+            await refreshSidebar();
+            showToast(`已永久删除 ${ids.length} 封邮件`);
+            setSelectedIds(new Set());
+            setMultiSelectMode(false);
+          } catch (err2) {
+            showToast(`批量永久删除失败：${String(err2)}`);
+          }
+        }
+      } else {
+        showToast(`批量删除失败：${errText}`);
+      }
+    } finally {
+      setBatchBusy(false);
+    }
+  };
+
   const handleDeleteMessage = async (id: number) => {
     try {
-      await deleteMessage(id);
+      await deleteMessage(id, false);
       setMessages((prev) => prev.filter((m) => m.id !== id));
       if (selectedId === id) {
         setSelectedId(null);
@@ -706,7 +1033,30 @@ export default function App() {
       await refreshSidebar();
       showToast("邮件已删除并同步到服务器");
     } catch (err) {
-      showToast(`删除失败：${String(err)}`);
+      const errText = String(err);
+      if (errText.includes("TRASH_NOT_FOUND")) {
+        if (
+          window.confirm(
+            "未识别到该邮箱的「已删除」文件夹，继续操作将从服务器永久删除此邮件且无法恢复，确定永久删除吗？"
+          )
+        ) {
+          try {
+            await deleteMessage(id, true);
+            setMessages((prev) => prev.filter((m) => m.id !== id));
+            if (selectedId === id) {
+              setSelectedId(null);
+              setDetail(null);
+              setThreadItems([]);
+            }
+            await refreshSidebar();
+            showToast("邮件已永久删除");
+          } catch (err2) {
+            showToast(`永久删除失败：${String(err2)}`);
+          }
+        }
+      } else {
+        showToast(`删除失败：${errText}`);
+      }
     }
   };
 
@@ -845,6 +1195,29 @@ export default function App() {
               type="button"
               onClick={() => {
                 setSearchQuery("");
+                setView({ scope: "drafts", title: "本地草稿" });
+              }}
+              className={`flex w-full cursor-pointer items-center justify-between rounded-lg px-3 py-2 transition ${
+                view.scope === "drafts" && !searchQuery
+                  ? "bg-blue-50 font-semibold text-blue-700"
+                  : "text-slate-700 hover:bg-slate-200/60"
+              }`}
+            >
+              <span className="flex items-center gap-2.5">
+                <FileText className="h-4 w-4" />
+                本地草稿
+              </span>
+              {drafts.length > 0 && (
+                <span className="rounded-full bg-slate-200 px-1.5 py-0.5 text-[11px] font-medium text-slate-700">
+                  {drafts.length}
+                </span>
+              )}
+            </button>
+
+            <button
+              type="button"
+              onClick={() => {
+                setSearchQuery("");
                 setView({ scope: "attachments", title: "全部附件" });
               }}
               className={`flex w-full cursor-pointer items-center gap-2.5 rounded-lg px-3 py-2 transition ${
@@ -968,6 +1341,19 @@ export default function App() {
                         type="button"
                         onClick={(e) => {
                           e.stopPropagation();
+                          setEditingConfigAccount(acc);
+                          setAddOpen(true);
+                        }}
+                        aria-label={`编辑账号配置 ${acc.email}`}
+                        title="编辑服务器与授权码"
+                        className="cursor-pointer rounded p-0.5 text-slate-400 opacity-0 transition hover:bg-blue-50 hover:text-blue-600 group-hover:opacity-100 focus-visible:opacity-100"
+                      >
+                        <SlidersHorizontal className="h-3 w-3" />
+                      </button>
+                      <button
+                        type="button"
+                        onClick={(e) => {
+                          e.stopPropagation();
                           handleStartRename(acc);
                         }}
                         aria-label={`重命名账号 ${acc.email}`}
@@ -1055,26 +1441,59 @@ export default function App() {
       {/* 中间栏：搜索栏 + 邮件列表 / 附件中心 */}
       <section className="flex w-88 shrink-0 flex-col border-r border-slate-200 bg-white">
         <div className="space-y-2 border-b border-slate-200/80 px-3.5 py-3">
-          <div className="flex items-center justify-between">
+          <div className="flex items-center justify-between gap-2">
             <h2 className="truncate text-sm font-semibold text-slate-900">
               {searchQuery.trim()
                 ? `搜索：${searchQuery.trim()}`
                 : view.title}
             </h2>
-            <button
-              type="button"
-              onClick={() => void handleSync()}
-              disabled={syncing || accounts.length === 0}
-              aria-label="同步新邮件"
-              title="增量同步新邮件"
-              className="cursor-pointer rounded-md p-1.5 text-slate-600 transition hover:bg-slate-100 hover:text-blue-600 disabled:cursor-not-allowed disabled:opacity-40 focus-visible:outline-2 focus-visible:outline-blue-600"
-            >
-              {syncing ? (
-                <Loader2 className="h-4 w-4 animate-spin text-blue-600" />
-              ) : (
-                <RefreshCw className="h-4 w-4" />
+            <div className="flex shrink-0 items-center gap-0.5">
+              {view.scope !== "attachments" && view.scope !== "drafts" && (
+                <>
+                  <button
+                    type="button"
+                    onClick={() => void handleMarkAllSeen()}
+                    disabled={batchBusy || accounts.length === 0}
+                    aria-label="当前列表全部标为已读"
+                    title="全部标为已读"
+                    className="cursor-pointer rounded-md p-1.5 text-slate-500 transition hover:bg-slate-100 hover:text-blue-600 disabled:opacity-40"
+                  >
+                    <CheckCheck className="h-4 w-4" />
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setMultiSelectMode((v) => !v);
+                      setSelectedIds(new Set());
+                    }}
+                    disabled={displayedMessages.length === 0}
+                    aria-label="批量选择邮件"
+                    title={multiSelectMode ? "退出多选" : "多选批量操作"}
+                    className={`cursor-pointer rounded-md p-1.5 transition disabled:opacity-40 ${
+                      multiSelectMode
+                        ? "bg-blue-50 text-blue-600"
+                        : "text-slate-500 hover:bg-slate-100 hover:text-blue-600"
+                    }`}
+                  >
+                    <CheckSquare className="h-4 w-4" />
+                  </button>
+                </>
               )}
-            </button>
+              <button
+                type="button"
+                onClick={() => void handleSync()}
+                disabled={syncing || accounts.length === 0}
+                aria-label="同步新邮件"
+                title="增量同步新邮件"
+                className="cursor-pointer rounded-md p-1.5 text-slate-600 transition hover:bg-slate-100 hover:text-blue-600 disabled:cursor-not-allowed disabled:opacity-40 focus-visible:outline-2 focus-visible:outline-blue-600"
+              >
+                {syncing ? (
+                  <Loader2 className="h-4 w-4 animate-spin text-blue-600" />
+                ) : (
+                  <RefreshCw className="h-4 w-4" />
+                )}
+              </button>
+            </div>
           </div>
 
           <div className="relative flex items-center">
@@ -1099,6 +1518,89 @@ export default function App() {
               </button>
             )}
           </div>
+
+          {/* 快捷筛选条（全部 / 未读 / 带附件） */}
+          {view.scope !== "attachments" && view.scope !== "drafts" && (
+            <div className="flex items-center gap-1.5">
+              {(
+                [
+                  { id: "all", label: "全部" },
+                  { id: "unread", label: "仅未读" },
+                  { id: "attachments", label: "带附件" },
+                ] as const
+              ).map((tab) => (
+                <button
+                  key={tab.id}
+                  type="button"
+                  onClick={() => setListFilter(tab.id)}
+                  className={`cursor-pointer rounded-full px-2.5 py-0.5 text-[11px] font-medium transition ${
+                    listFilter === tab.id
+                      ? "bg-blue-600 text-white shadow-xs"
+                      : "bg-slate-100 text-slate-600 hover:bg-slate-200/80"
+                  }`}
+                >
+                  {tab.label}
+                </button>
+              ))}
+            </div>
+          )}
+
+          {/* 多选批量操作条 */}
+          {multiSelectMode &&
+            view.scope !== "attachments" &&
+            view.scope !== "drafts" && (
+              <div className="flex items-center justify-between rounded-lg border border-blue-200 bg-blue-50/80 px-2.5 py-1.5 text-xs">
+                <button
+                  type="button"
+                  onClick={() => {
+                    if (selectedIds.size === displayedMessages.length) {
+                      setSelectedIds(new Set());
+                    } else {
+                      setSelectedIds(
+                        new Set(displayedMessages.map((m) => m.id))
+                      );
+                    }
+                  }}
+                  className="cursor-pointer font-medium text-blue-700 hover:underline"
+                >
+                  {selectedIds.size === displayedMessages.length
+                    ? "取消全选"
+                    : `全选 (${selectedIds.size}/${displayedMessages.length})`}
+                </button>
+                <div className="flex items-center gap-1">
+                  <button
+                    type="button"
+                    disabled={batchBusy || selectedIds.size === 0}
+                    onClick={() => void handleBatchSeen(true)}
+                    title="批量标为已读"
+                    className="inline-flex cursor-pointer items-center gap-1 rounded px-1.5 py-1 text-[11px] font-medium text-slate-700 hover:bg-white disabled:opacity-40"
+                  >
+                    <MailOpen className="h-3.5 w-3.5" />
+                    已读
+                  </button>
+                  <button
+                    type="button"
+                    disabled={batchBusy || selectedIds.size === 0}
+                    onClick={() => void handleBatchSeen(false)}
+                    title="批量标为未读"
+                    className="inline-flex cursor-pointer items-center gap-1 rounded px-1.5 py-1 text-[11px] font-medium text-slate-700 hover:bg-white disabled:opacity-40"
+                  >
+                    <Mail className="h-3.5 w-3.5" />
+                    未读
+                  </button>
+                  <button
+                    type="button"
+                    disabled={batchBusy || selectedIds.size === 0}
+                    onClick={() => void handleBatchDelete()}
+                    title="批量删除选中邮件"
+                    className="inline-flex cursor-pointer items-center gap-1 rounded px-1.5 py-1 text-[11px] font-medium text-rose-600 hover:bg-rose-50 disabled:opacity-40"
+                  >
+                    <Trash2 className="h-3.5 w-3.5" />
+                    删除
+                  </button>
+                </div>
+              </div>
+            )}
         </div>
 
         {statusToast && (
@@ -1107,7 +1609,64 @@ export default function App() {
           </div>
         )}
 
-        {view.scope === "attachments" && !searchQuery.trim() ? (
+        {view.scope === "drafts" && !searchQuery.trim() ? (
+          drafts.length === 0 ? (
+            <div className="flex flex-1 flex-col items-center justify-center px-6 text-center text-sm text-slate-400">
+              <FileText className="mb-2 h-9 w-9 text-slate-300" />
+              <p>暂无本地草稿</p>
+              <p className="mt-1 text-xs">
+                在写邮件弹窗中点击左下角「存草稿」即可暂存到这里
+              </p>
+            </div>
+          ) : (
+            <div className="flex-1 divide-y divide-slate-100 overflow-y-auto">
+              {drafts.map((d) => (
+                <div
+                  key={d.id}
+                  className="group flex items-start justify-between gap-2 px-4 py-3 transition hover:bg-slate-50"
+                >
+                  <button
+                    type="button"
+                    onClick={() => handleOpenDraft(d)}
+                    className="min-w-0 flex-1 cursor-pointer text-left"
+                  >
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="truncate text-sm font-medium text-slate-900">
+                        {d.subject.trim() || "(无主题草稿)"}
+                      </span>
+                      <span className="shrink-0 text-[11px] text-slate-400">
+                        {formatShortDate(d.updatedAt)}
+                      </span>
+                    </div>
+                    <div className="mt-0.5 truncate text-xs text-slate-500">
+                      收件人：{d.toText.trim() || "未填写"}
+                    </div>
+                    <div className="mt-1 flex items-center gap-2 text-[11px] text-slate-400">
+                      <span className="truncate">
+                        {d.bodyPlain.trim().slice(0, 50) || "暂无正文内容"}
+                      </span>
+                      {d.attachments.length > 0 && (
+                        <span className="inline-flex shrink-0 items-center gap-0.5 rounded bg-slate-100 px-1.5 py-0.5 text-[10px] text-slate-600">
+                          <Paperclip className="h-2.5 w-2.5" />
+                          {d.attachments.length}
+                        </span>
+                      )}
+                    </div>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => void handleDeleteDraftItem(d.id)}
+                    aria-label="删除草稿"
+                    title="删除草稿"
+                    className="cursor-pointer rounded p-1.5 text-slate-400 opacity-0 transition hover:bg-rose-50 hover:text-rose-600 group-hover:opacity-100 focus-visible:opacity-100"
+                  >
+                    <Trash2 className="h-3.5 w-3.5" />
+                  </button>
+                </div>
+              ))}
+            </div>
+          )
+        ) : view.scope === "attachments" && !searchQuery.trim() ? (
           allAttachments.length === 0 ? (
             <div className="flex flex-1 flex-col items-center justify-center px-6 text-center text-sm text-slate-400">
               <Paperclip className="mb-2 h-9 w-9 text-slate-300" />
@@ -1189,19 +1748,35 @@ export default function App() {
             <Loader2 className="mr-2 h-4 w-4 animate-spin text-blue-600" />
             正在检索本地索引...
           </div>
-        ) : messages.length === 0 ? (
+        ) : displayedMessages.length === 0 ? (
           <div className="flex flex-1 flex-col items-center justify-center px-6 text-center text-sm text-slate-400">
             <Inbox className="mb-2 h-9 w-9 text-slate-300" />
-            <p>{searchQuery.trim() ? "未找到匹配的邮件" : "当前列表暂无邮件"}</p>
-            {!searchQuery.trim() && (
+            <p>
+              {searchQuery.trim()
+                ? "未找到匹配的邮件"
+                : listFilter !== "all"
+                  ? "当前筛选条件下暂无邮件"
+                  : "当前列表暂无邮件"}
+            </p>
+            {listFilter !== "all" ? (
               <button
                 type="button"
-                onClick={() => void handleSync()}
-                disabled={syncing}
+                onClick={() => setListFilter("all")}
                 className="mt-3 cursor-pointer text-xs font-medium text-blue-600 hover:text-blue-700"
               >
-                点击立即同步
+                查看全部邮件
               </button>
+            ) : (
+              !searchQuery.trim() && (
+                <button
+                  type="button"
+                  onClick={() => void handleSync()}
+                  disabled={syncing}
+                  className="mt-3 cursor-pointer text-xs font-medium text-blue-600 hover:text-blue-700"
+                >
+                  点击立即同步
+                </button>
+              )
             )}
           </div>
         ) : (
@@ -1214,8 +1789,9 @@ export default function App() {
               }}
             >
               {rowVirtualizer.getVirtualItems().map((vRow) => {
-                const msg = messages[vRow.index];
+                const msg = displayedMessages[vRow.index];
                 const isSelected = selectedId === msg.id;
+                const isChecked = selectedIds.has(msg.id);
                 return (
                   <div
                     key={msg.id}
@@ -1230,70 +1806,90 @@ export default function App() {
                   >
                     <button
                       type="button"
-                      onClick={() => void loadMessageById(msg.id, true)}
-                      className={`flex h-full w-full cursor-pointer flex-col justify-center border-b border-slate-100 px-4 py-2.5 text-left transition ${
-                        isSelected
-                          ? "bg-blue-50/90"
-                          : "bg-white hover:bg-slate-50"
+                      onClick={() => {
+                        if (multiSelectMode) {
+                          toggleSelectMessageId(msg.id);
+                        } else {
+                          void loadMessageById(msg.id, true);
+                        }
+                      }}
+                      className={`flex h-full w-full cursor-pointer items-center gap-2.5 border-b border-slate-100 px-4 py-2.5 text-left transition ${
+                        isChecked
+                          ? "bg-blue-50"
+                          : isSelected
+                            ? "bg-blue-50/90"
+                            : "bg-white hover:bg-slate-50"
                       }`}
                     >
-                      <div className="flex items-center justify-between gap-2">
-                        <div className="flex min-w-0 items-center gap-1.5">
-                          {!msg.isSeen && (
-                            <span
-                              className="h-2 w-2 shrink-0 rounded-full bg-blue-600"
-                              aria-label="未读"
-                            />
+                      {multiSelectMode && (
+                        <span className="shrink-0 text-blue-600">
+                          {isChecked ? (
+                            <CheckSquare className="h-4 w-4" />
+                          ) : (
+                            <Square className="h-4 w-4 text-slate-300" />
                           )}
-                          <span
-                            className={`truncate text-sm ${
-                              msg.isSeen
-                                ? "font-medium text-slate-700"
-                                : "font-semibold text-slate-950"
-                            }`}
-                          >
-                            {msg.fromName || msg.fromAddr}
+                        </span>
+                      )}
+                      <div className="flex min-w-0 flex-1 flex-col justify-center">
+                        <div className="flex items-center justify-between gap-2">
+                          <div className="flex min-w-0 items-center gap-1.5">
+                            {!msg.isSeen && (
+                              <span
+                                className="h-2 w-2 shrink-0 rounded-full bg-blue-600"
+                                aria-label="未读"
+                              />
+                            )}
+                            <span
+                              className={`truncate text-sm ${
+                                msg.isSeen
+                                  ? "font-medium text-slate-700"
+                                  : "font-semibold text-slate-950"
+                              }`}
+                            >
+                              {msg.fromName || msg.fromAddr}
+                            </span>
+                          </div>
+                          <span className="shrink-0 text-[11px] text-slate-400">
+                            {formatShortDate(msg.dateTs)}
                           </span>
                         </div>
-                        <span className="shrink-0 text-[11px] text-slate-400">
-                          {formatShortDate(msg.dateTs)}
-                        </span>
-                      </div>
 
-                      <div className="mt-0.5 flex items-center justify-between gap-2">
-                        <span
-                          className={`truncate text-xs ${
-                            msg.isSeen
-                              ? "text-slate-600"
-                              : "font-semibold text-slate-900"
-                          }`}
-                        >
-                          {msg.subject}
-                        </span>
-                        <div className="flex shrink-0 items-center gap-1">
-                          {msg.hasAttachments && (
-                            <Paperclip className="h-3.5 w-3.5 text-slate-400" />
-                          )}
-                          {msg.isFlagged && (
-                            <Star className="h-3.5 w-3.5 fill-amber-400 text-amber-500" />
-                          )}
+                        <div className="mt-0.5 flex items-center justify-between gap-2">
+                          <span
+                            className={`truncate text-xs ${
+                              msg.isSeen
+                                ? "text-slate-600"
+                                : "font-semibold text-slate-900"
+                            }`}
+                          >
+                            {msg.subject}
+                          </span>
+                          <div className="flex shrink-0 items-center gap-1">
+                            {msg.hasAttachments && (
+                              <Paperclip className="h-3.5 w-3.5 text-slate-400" />
+                            )}
+                            {msg.isFlagged && (
+                              <Star className="h-3.5 w-3.5 fill-amber-400 text-amber-500" />
+                            )}
+                          </div>
                         </div>
-                      </div>
 
-                      <div className="mt-1 flex items-center justify-between gap-2">
-                        <span className="truncate text-[11px] text-slate-400">
-                          {msg.snippet ||
-                            (view.scope === "all_inboxes" || searchQuery.trim()
-                              ? msg.accountEmail
-                              : "点击加载正文")}
-                        </span>
-                        {(view.scope === "all_inboxes" ||
-                          searchQuery.trim()) &&
-                          msg.snippet && (
-                            <span className="max-w-28 shrink-0 truncate rounded bg-slate-100 px-1.5 py-0.5 text-[10px] text-slate-500">
-                              {msg.accountEmail}
-                            </span>
-                          )}
+                        <div className="mt-1 flex items-center justify-between gap-2">
+                          <span className="truncate text-[11px] text-slate-400">
+                            {msg.snippet ||
+                              (view.scope === "all_inboxes" ||
+                              searchQuery.trim()
+                                ? msg.accountEmail
+                                : "点击加载正文")}
+                          </span>
+                          {(view.scope === "all_inboxes" ||
+                            searchQuery.trim()) &&
+                            msg.snippet && (
+                              <span className="max-w-28 shrink-0 truncate rounded bg-slate-100 px-1.5 py-0.5 text-[10px] text-slate-500">
+                                {msg.accountEmail}
+                              </span>
+                            )}
+                        </div>
                       </div>
                     </button>
                   </div>
@@ -1322,6 +1918,8 @@ export default function App() {
       {/* 右侧安全阅读器 */}
       <MailReader
         detail={detail}
+        selectedMessageId={selectedId}
+        autoLoadRemoteImages={autoLoadRemoteImages}
         threadItems={threadItems}
         accountFolders={activeDetailAccountFolders}
         loading={detailLoading}
@@ -1356,21 +1954,33 @@ export default function App() {
         );
       })()}
 
-      {/* 添加账号弹窗 */}
+      {/* 添加 / 编辑账号弹窗 */}
       <AddAccountModal
         open={addOpen}
-        onClose={() => setAddOpen(false)}
+        editingAccount={editingConfigAccount}
+        onClose={() => {
+          setAddOpen(false);
+          setEditingConfigAccount(null);
+        }}
         onOpenSettings={() => setSettingsOpen(true)}
         onAdded={async (acc) => {
           await refreshSidebar();
           await refreshMessages(view);
-          showToast(`已成功接入账号 ${acc.email} 并完成收件箱首次同步`);
+          showToast(`已接入账号 ${acc.email}（如收件箱暂未拉取完成可点击右上角刷新同步）`);
+        }}
+        onUpdated={async (acc) => {
+          await refreshSidebar();
+          showToast(`已保存账号 ${acc.email} 的最新配置并重启后台连接`);
         }}
       />
 
-      {/* 网络代理与 OAuth2 设置弹窗 */}
+      {/* 网络代理、OAuth2 与签名设置弹窗 */}
       <SettingsModal
         open={settingsOpen}
+        autoLoadRemoteImages={autoLoadRemoteImages}
+        onChangeAutoLoadRemoteImages={handleChangeAutoLoadRemoteImages}
+        mailSignature={mailSignature}
+        onChangeMailSignature={handleChangeMailSignature}
         onClose={() => setSettingsOpen(false)}
         onSaved={(msg) => showToast(msg)}
       />
@@ -1380,9 +1990,13 @@ export default function App() {
         open={composeOpen}
         accounts={accounts}
         draft={composeDraft}
+        autoLoadRemoteImages={autoLoadRemoteImages}
+        mailSignature={mailSignature}
         onClose={() => setComposeOpen(false)}
+        onDraftChanged={() => void refreshDrafts()}
         onSent={(msg, sentAccountId) => {
           showToast(msg);
+          void refreshDrafts();
           void syncAccount(sentAccountId)
             .then(async () => {
               await refreshSidebar();

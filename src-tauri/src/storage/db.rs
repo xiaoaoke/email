@@ -77,6 +77,7 @@ pub struct MessageDetail {
     pub subject: String,
     pub from_name: String,
     pub from_addr: String,
+    pub reply_to: Option<String>,
     pub to: Vec<String>,
     pub cc: Vec<String>,
     pub date_ts: i64,
@@ -114,6 +115,27 @@ pub struct ThreadItem {
     pub is_seen: bool,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LocalDraft {
+    pub id: String,
+    pub account_id: String,
+    pub mode: String,
+    pub to_text: String,
+    pub cc_text: String,
+    pub bcc_text: String,
+    pub subject: String,
+    pub body_html: String,
+    pub body_plain: String,
+    pub attachments: Vec<String>,
+    pub quoted_html: Option<String>,
+    pub quoted_plain: Option<String>,
+    pub quoted_meta_json: Option<String>,
+    pub in_reply_to: Option<String>,
+    pub references_header: Option<String>,
+    pub updated_at: i64,
+}
+
 #[derive(Debug, Clone)]
 pub struct NewMessageHeader {
     pub uid: u32,
@@ -123,6 +145,7 @@ pub struct NewMessageHeader {
     pub subject: String,
     pub from_name: String,
     pub from_addr: String,
+    pub reply_to: Option<String>,
     pub to_json: String,
     pub cc_json: String,
     pub date_ts: i64,
@@ -259,6 +282,20 @@ impl Database {
                 value TEXT NOT NULL
             );
 
+            CREATE TABLE IF NOT EXISTS local_drafts (
+                id TEXT PRIMARY KEY,
+                account_id TEXT NOT NULL,
+                mode TEXT NOT NULL DEFAULT 'new',
+                to_text TEXT NOT NULL DEFAULT '',
+                cc_text TEXT NOT NULL DEFAULT '',
+                bcc_text TEXT NOT NULL DEFAULT '',
+                subject TEXT NOT NULL DEFAULT '',
+                body_html TEXT NOT NULL DEFAULT '',
+                body_plain TEXT NOT NULL DEFAULT '',
+                attachments_json TEXT NOT NULL DEFAULT '[]',
+                updated_at INTEGER NOT NULL
+            );
+
             INSERT INTO messages_fts(messages_fts) VALUES('rebuild');
             ",
         )?;
@@ -280,6 +317,34 @@ impl Database {
                 "ALTER TABLE accounts ADD COLUMN auth_type TEXT NOT NULL DEFAULT 'password'",
                 [],
             )?;
+        }
+
+        // 兼容老数据库：补齐 messages.reply_to 列
+        let msg_cols: Vec<String> = conn
+            .prepare("PRAGMA table_info(messages)")?
+            .query_map([], |row| row.get::<_, String>(1))?
+            .filter_map(Result::ok)
+            .collect();
+        if !msg_cols.iter().any(|c| c == "reply_to") {
+            conn.execute("ALTER TABLE messages ADD COLUMN reply_to TEXT", [])?;
+        }
+
+        // 兼容老数据库：补齐 local_drafts 的引用正文与线程关联列
+        let draft_cols: Vec<String> = conn
+            .prepare("PRAGMA table_info(local_drafts)")?
+            .query_map([], |row| row.get::<_, String>(1))?
+            .filter_map(Result::ok)
+            .collect();
+        for (col, ddl) in [
+            ("quoted_html", "ALTER TABLE local_drafts ADD COLUMN quoted_html TEXT"),
+            ("quoted_plain", "ALTER TABLE local_drafts ADD COLUMN quoted_plain TEXT"),
+            ("quoted_meta_json", "ALTER TABLE local_drafts ADD COLUMN quoted_meta_json TEXT"),
+            ("in_reply_to", "ALTER TABLE local_drafts ADD COLUMN in_reply_to TEXT"),
+            ("references_header", "ALTER TABLE local_drafts ADD COLUMN references_header TEXT"),
+        ] {
+            if !draft_cols.iter().any(|c| c == col) {
+                conn.execute(ddl, [])?;
+            }
         }
 
         Ok(())
@@ -408,6 +473,34 @@ impl Database {
         Ok(())
     }
 
+    pub fn update_account(
+        &self,
+        account_id: &str,
+        display_name: &str,
+        imap_host: &str,
+        imap_port: u16,
+        smtp_host: &str,
+        smtp_port: u16,
+        use_ssl: bool,
+    ) -> Result<(), rusqlite::Error> {
+        let conn = self.conn.lock().expect("数据库锁异常");
+        conn.execute(
+            "UPDATE accounts
+             SET display_name = ?1, imap_host = ?2, imap_port = ?3, smtp_host = ?4, smtp_port = ?5, use_ssl = ?6
+             WHERE id = ?7",
+            params![
+                display_name,
+                imap_host,
+                imap_port,
+                smtp_host,
+                smtp_port,
+                if use_ssl { 1 } else { 0 },
+                account_id
+            ],
+        )?;
+        Ok(())
+    }
+
     pub fn reorder_accounts(&self, account_ids: &[String]) -> Result<(), rusqlite::Error> {
         let mut conn = self.conn.lock().expect("数据库锁异常");
         let tx = conn.transaction()?;
@@ -422,9 +515,31 @@ impl Database {
         Ok(())
     }
 
-    pub fn delete_account(&self, account_id: &str) -> Result<(), rusqlite::Error> {
-        let conn = self.conn.lock().expect("数据库锁异常");
-        conn.execute("DELETE FROM accounts WHERE id = ?1", params![account_id])?;
+    pub fn delete_account(&self, account_id: &str) -> Result<usize, rusqlite::Error> {
+        let mut conn = self.conn.lock().expect("数据库锁异常");
+        let tx = conn.transaction()?;
+        tx.execute(
+            "DELETE FROM local_drafts WHERE account_id = ?1",
+            params![account_id],
+        )?;
+        let deleted = tx.execute("DELETE FROM accounts WHERE id = ?1", params![account_id])?;
+        tx.commit()?;
+        Ok(deleted)
+    }
+
+    /// 更换 IMAP 服务器主机后重置该账号所有文件夹同步代次与游标，避免沿用旧服务器 UID 状态
+    pub fn reset_account_sync_state(&self, account_id: &str) -> Result<(), rusqlite::Error> {
+        let mut conn = self.conn.lock().expect("数据库锁异常");
+        let tx = conn.transaction()?;
+        tx.execute(
+            "DELETE FROM messages WHERE account_id = ?1",
+            params![account_id],
+        )?;
+        tx.execute(
+            "UPDATE folders SET uid_validity = 0, last_synced_uid = 0, unread_count = 0 WHERE account_id = ?1",
+            params![account_id],
+        )?;
+        tx.commit()?;
         Ok(())
     }
 
@@ -517,11 +632,14 @@ impl Database {
         .optional()
     }
 
-    /// 事务提交增量同步到的邮件头并更新文件夹游标与未读数
+    /// 事务提交增量同步到的邮件头并更新文件夹游标与未读数；
+    /// 事务内校验出发时的 (expected_uid_validity, expected_last_uid)，防止迟到的并发同步倒退代次或游标。
     pub fn commit_synced_headers(
         &self,
         account_id: &str,
         folder_id: i64,
+        expected_uid_validity: u32,
+        expected_last_uid: u32,
         uid_validity: u32,
         reset_folder: bool,
         new_last_uid: u32,
@@ -529,6 +647,26 @@ impl Database {
     ) -> Result<usize, rusqlite::Error> {
         let mut conn = self.conn.lock().expect("数据库锁异常");
         let tx = conn.transaction()?;
+
+        let current_state: Option<(u32, u32)> = tx
+            .query_row(
+                "SELECT uid_validity, last_synced_uid FROM folders WHERE id = ?1",
+                params![folder_id],
+                |row| {
+                    Ok((
+                        row.get::<_, i64>(0)? as u32,
+                        row.get::<_, i64>(1)? as u32,
+                    ))
+                },
+            )
+            .optional()?;
+        let Some((cur_uv, cur_last)) = current_state else {
+            return Ok(0);
+        };
+        if cur_uv != expected_uid_validity || cur_last != expected_last_uid {
+            // 文件夹在本次网络同步期间已被更新的请求推进或重置，丢弃过期结果防止代次/游标倒退
+            return Ok(0);
+        }
 
         if reset_folder {
             tx.execute(
@@ -539,19 +677,21 @@ impl Database {
 
         let mut inserted = 0usize;
         {
-            let mut stmt = tx.prepare(
-                "INSERT INTO messages (
+            let mut insert_stmt = tx.prepare(
+                "INSERT OR IGNORE INTO messages (
                     account_id, folder_id, uid, message_id, in_reply_to, references_json,
-                    subject, from_name, from_addr, to_json, cc_json, date_ts,
+                    subject, from_name, from_addr, reply_to, to_json, cc_json, date_ts,
                     is_seen, is_flagged, has_attachments
-                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)
-                 ON CONFLICT(account_id, folder_id, uid) DO UPDATE SET
-                    is_seen = excluded.is_seen,
-                    is_flagged = excluded.is_flagged",
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)",
+            )?;
+            let mut update_stmt = tx.prepare(
+                "UPDATE messages
+                 SET is_seen = ?1, is_flagged = ?2, reply_to = COALESCE(NULLIF(reply_to, ''), ?3)
+                 WHERE account_id = ?4 AND folder_id = ?5 AND uid = ?6",
             )?;
 
             for h in headers {
-                let changed = stmt.execute(params![
+                let changed = insert_stmt.execute(params![
                     account_id,
                     folder_id,
                     h.uid as i64,
@@ -561,6 +701,7 @@ impl Database {
                     h.subject,
                     h.from_name,
                     h.from_addr,
+                    h.reply_to,
                     h.to_json,
                     h.cc_json,
                     h.date_ts,
@@ -570,6 +711,16 @@ impl Database {
                 ])?;
                 if changed > 0 {
                     inserted += 1;
+                } else {
+                    // 已存在的邮件只同步标志位并补全缺失的 reply_to，绝不计入新邮件数量
+                    let _ = update_stmt.execute(params![
+                        if h.is_seen { 1 } else { 0 },
+                        if h.is_flagged { 1 } else { 0 },
+                        h.reply_to,
+                        account_id,
+                        folder_id,
+                        h.uid as i64,
+                    ]);
                 }
             }
         }
@@ -685,6 +836,7 @@ impl Database {
             String,
             String,
             String,
+            Option<String>,
             String,
             String,
             i64,
@@ -698,7 +850,7 @@ impl Database {
         let conn = self.conn.lock().expect("数据库锁异常");
         conn.query_row(
             "SELECT account_id, folder_id, uid, message_id, subject, from_name, from_addr,
-                    to_json, cc_json, date_ts, is_seen, is_flagged, body_fetched, eml_path
+                    reply_to, to_json, cc_json, date_ts, is_seen, is_flagged, body_fetched, eml_path
              FROM messages WHERE id = ?1",
             params![message_id],
             |row| {
@@ -713,10 +865,11 @@ impl Database {
                     row.get(7)?,
                     row.get(8)?,
                     row.get(9)?,
-                    row.get::<_, i64>(10)? != 0,
+                    row.get(10)?,
                     row.get::<_, i64>(11)? != 0,
                     row.get::<_, i64>(12)? != 0,
-                    row.get(13)?,
+                    row.get::<_, i64>(13)? != 0,
+                    row.get(14)?,
                 ))
             },
         )
@@ -744,22 +897,24 @@ impl Database {
         )
     }
 
-    /// 批量同步远端最新已读/星标标志回本地数据库
+    /// 批量同步远端最新已读/星标标志，并对账清理在 [range_min, range_max] 区间内已被远端删除/移走的邮件
     pub fn sync_remote_flags(
         &self,
         folder_id: i64,
+        range_min: u32,
+        range_max: u32,
         flags: &[(u32, bool, bool)],
-    ) -> Result<(), rusqlite::Error> {
-        if flags.is_empty() {
-            return Ok(());
-        }
+    ) -> Result<usize, rusqlite::Error> {
         let mut conn = self.conn.lock().expect("数据库锁异常");
         let tx = conn.transaction()?;
+
+        let mut alive_uids = std::collections::HashSet::with_capacity(flags.len());
         {
             let mut stmt = tx.prepare(
                 "UPDATE messages SET is_seen = ?1, is_flagged = ?2 WHERE folder_id = ?3 AND uid = ?4",
             )?;
             for &(uid, is_seen, is_flagged) in flags {
+                alive_uids.insert(uid);
                 stmt.execute(params![
                     if is_seen { 1 } else { 0 },
                     if is_flagged { 1 } else { 0 },
@@ -768,6 +923,30 @@ impl Database {
                 ])?;
             }
         }
+
+        // 找出本地落在该同步区间但服务端已不存在的 UID，执行对账清理
+        let mut removed = 0usize;
+        if range_min <= range_max && range_max > 0 {
+            let local_rows: Vec<(i64, u32)> = {
+                let mut stmt = tx.prepare(
+                    "SELECT id, uid FROM messages WHERE folder_id = ?1 AND uid BETWEEN ?2 AND ?3",
+                )?;
+                let mapped = stmt
+                    .query_map(params![folder_id, range_min as i64, range_max as i64], |row| {
+                        Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)? as u32))
+                    })?
+                    .collect::<Result<Vec<_>, _>>()?;
+                mapped
+            };
+
+            let mut del_stmt = tx.prepare("DELETE FROM messages WHERE id = ?1")?;
+            for (msg_id, uid) in local_rows {
+                if !alive_uids.contains(&uid) {
+                    removed += del_stmt.execute(params![msg_id])?;
+                }
+            }
+        }
+
         let unread_count: i64 = tx.query_row(
             "SELECT COUNT(*) FROM messages WHERE folder_id = ?1 AND is_seen = 0",
             params![folder_id],
@@ -778,7 +957,7 @@ impl Database {
             params![unread_count, folder_id],
         )?;
         tx.commit()?;
-        Ok(())
+        Ok(removed)
     }
 
     /// 插入历史更早邮件头（不倒退 last_synced_uid 游标）
@@ -798,9 +977,9 @@ impl Database {
             let mut stmt = tx.prepare(
                 "INSERT OR IGNORE INTO messages (
                     account_id, folder_id, uid, message_id, in_reply_to, references_json,
-                    subject, from_name, from_addr, to_json, cc_json, date_ts,
+                    subject, from_name, from_addr, reply_to, to_json, cc_json, date_ts,
                     is_seen, is_flagged, has_attachments
-                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)",
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)",
             )?;
             for h in headers {
                 let changed = stmt.execute(params![
@@ -813,6 +992,7 @@ impl Database {
                     h.subject,
                     h.from_name,
                     h.from_addr,
+                    h.reply_to,
                     h.to_json,
                     h.cc_json,
                     h.date_ts,
@@ -1282,6 +1462,260 @@ impl Database {
             .collect::<Result<Vec<_>, _>>()?;
         Ok(rows)
     }
+
+    /// 批量获取邮件的 (id, account_id, folder_id, uid)
+    pub fn get_messages_meta(
+        &self,
+        message_ids: &[i64],
+    ) -> Result<Vec<(i64, String, i64, u32)>, rusqlite::Error> {
+        if message_ids.is_empty() {
+            return Ok(vec![]);
+        }
+        let conn = self.conn.lock().expect("数据库锁异常");
+        let mut stmt = conn.prepare(
+            "SELECT id, account_id, folder_id, uid FROM messages WHERE id = ?1",
+        )?;
+        let mut out = Vec::with_capacity(message_ids.len());
+        for &mid in message_ids {
+            if let Some(row) = stmt
+                .query_row(params![mid], |r| {
+                    Ok((
+                        r.get::<_, i64>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, i64>(2)?,
+                        r.get::<_, i64>(3)? as u32,
+                    ))
+                })
+                .optional()?
+            {
+                out.push(row);
+            }
+        }
+        Ok(out)
+    }
+
+    /// 批量设置已读/未读状态并同步重算涉及文件夹的未读数
+    pub fn set_messages_seen(
+        &self,
+        message_ids: &[i64],
+        is_seen: bool,
+    ) -> Result<(), rusqlite::Error> {
+        if message_ids.is_empty() {
+            return Ok(());
+        }
+        let mut conn = self.conn.lock().expect("数据库锁异常");
+        let tx = conn.transaction()?;
+        let mut touched_folders = std::collections::HashSet::new();
+        {
+            let mut get_f = tx.prepare("SELECT folder_id FROM messages WHERE id = ?1")?;
+            let mut upd = tx.prepare("UPDATE messages SET is_seen = ?1 WHERE id = ?2")?;
+            let seen_val = if is_seen { 1 } else { 0 };
+            for &mid in message_ids {
+                if let Some(fid) = get_f
+                    .query_row(params![mid], |r| r.get::<_, i64>(0))
+                    .optional()?
+                {
+                    touched_folders.insert(fid);
+                    upd.execute(params![seen_val, mid])?;
+                }
+            }
+        }
+        for fid in touched_folders {
+            let unread: i64 = tx.query_row(
+                "SELECT COUNT(*) FROM messages WHERE folder_id = ?1 AND is_seen = 0",
+                params![fid],
+                |r| r.get(0),
+            )?;
+            tx.execute(
+                "UPDATE folders SET unread_count = ?1 WHERE id = ?2",
+                params![unread, fid],
+            )?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// 批量删除本地邮件记录并重算涉及文件夹的未读数
+    pub fn delete_messages_local(&self, message_ids: &[i64]) -> Result<(), rusqlite::Error> {
+        if message_ids.is_empty() {
+            return Ok(());
+        }
+        let mut conn = self.conn.lock().expect("数据库锁异常");
+        let tx = conn.transaction()?;
+        let mut touched_folders = std::collections::HashSet::new();
+        {
+            let mut get_f = tx.prepare("SELECT folder_id FROM messages WHERE id = ?1")?;
+            let mut del = tx.prepare("DELETE FROM messages WHERE id = ?1")?;
+            for &mid in message_ids {
+                if let Some(fid) = get_f
+                    .query_row(params![mid], |r| r.get::<_, i64>(0))
+                    .optional()?
+                {
+                    touched_folders.insert(fid);
+                    del.execute(params![mid])?;
+                }
+            }
+        }
+        for fid in touched_folders {
+            let unread: i64 = tx.query_row(
+                "SELECT COUNT(*) FROM messages WHERE folder_id = ?1 AND is_seen = 0",
+                params![fid],
+                |r| r.get(0),
+            )?;
+            tx.execute(
+                "UPDATE folders SET unread_count = ?1 WHERE id = ?2",
+                params![unread, fid],
+            )?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// 查询当前视图下的所有未读邮件（用于“一键全部标为已读”）
+    pub fn list_unread_for_scope(
+        &self,
+        scope: &str,
+        account_id: Option<&str>,
+        folder_id: Option<i64>,
+    ) -> Result<Vec<(i64, String, i64, u32)>, rusqlite::Error> {
+        let conn = self.conn.lock().expect("数据库锁异常");
+        let map_row = |r: &rusqlite::Row<'_>| {
+            Ok((
+                r.get::<_, i64>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, i64>(2)?,
+                r.get::<_, i64>(3)? as u32,
+            ))
+        };
+        match scope {
+            "unified_inbox" => {
+                let mut stmt = conn.prepare(
+                    "SELECT m.id, m.account_id, m.folder_id, m.uid
+                     FROM messages m JOIN folders f ON f.id = m.folder_id
+                     WHERE f.role = 'inbox' AND m.is_seen = 0",
+                )?;
+                let rows = stmt.query_map([], map_row)?.collect::<Result<Vec<_>, _>>()?;
+                Ok(rows)
+            }
+            "starred" => {
+                let mut stmt = conn.prepare(
+                    "SELECT id, account_id, folder_id, uid FROM messages WHERE is_flagged = 1 AND is_seen = 0",
+                )?;
+                let rows = stmt.query_map([], map_row)?.collect::<Result<Vec<_>, _>>()?;
+                Ok(rows)
+            }
+            "folder" => {
+                let fid = folder_id.unwrap_or(-1);
+                let mut stmt = conn.prepare(
+                    "SELECT id, account_id, folder_id, uid FROM messages WHERE folder_id = ?1 AND is_seen = 0",
+                )?;
+                let rows = stmt.query_map(params![fid], map_row)?.collect::<Result<Vec<_>, _>>()?;
+                Ok(rows)
+            }
+            "account_inbox" => {
+                let aid = account_id.unwrap_or("");
+                let mut stmt = conn.prepare(
+                    "SELECT m.id, m.account_id, m.folder_id, m.uid
+                     FROM messages m JOIN folders f ON f.id = m.folder_id
+                     WHERE m.account_id = ?1 AND f.role = 'inbox' AND m.is_seen = 0",
+                )?;
+                let rows = stmt.query_map(params![aid], map_row)?.collect::<Result<Vec<_>, _>>()?;
+                Ok(rows)
+            }
+            _ => Ok(vec![]),
+        }
+    }
+
+    pub fn save_draft(&self, draft: &LocalDraft) -> Result<(), rusqlite::Error> {
+        let conn = self.conn.lock().expect("数据库锁异常");
+        let attachments_json =
+            serde_json::to_string(&draft.attachments).unwrap_or_else(|_| "[]".to_string());
+        conn.execute(
+            "INSERT INTO local_drafts (
+                id, account_id, mode, to_text, cc_text, bcc_text,
+                subject, body_html, body_plain, attachments_json,
+                quoted_html, quoted_plain, quoted_meta_json, in_reply_to, references_header,
+                updated_at
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)
+             ON CONFLICT(id) DO UPDATE SET
+                account_id = excluded.account_id,
+                mode = excluded.mode,
+                to_text = excluded.to_text,
+                cc_text = excluded.cc_text,
+                bcc_text = excluded.bcc_text,
+                subject = excluded.subject,
+                body_html = excluded.body_html,
+                body_plain = excluded.body_plain,
+                attachments_json = excluded.attachments_json,
+                quoted_html = excluded.quoted_html,
+                quoted_plain = excluded.quoted_plain,
+                quoted_meta_json = excluded.quoted_meta_json,
+                in_reply_to = excluded.in_reply_to,
+                references_header = excluded.references_header,
+                updated_at = excluded.updated_at",
+            params![
+                draft.id,
+                draft.account_id,
+                draft.mode,
+                draft.to_text,
+                draft.cc_text,
+                draft.bcc_text,
+                draft.subject,
+                draft.body_html,
+                draft.body_plain,
+                attachments_json,
+                draft.quoted_html,
+                draft.quoted_plain,
+                draft.quoted_meta_json,
+                draft.in_reply_to,
+                draft.references_header,
+                draft.updated_at,
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn list_drafts(&self) -> Result<Vec<LocalDraft>, rusqlite::Error> {
+        let conn = self.conn.lock().expect("数据库锁异常");
+        let mut stmt = conn.prepare(
+            "SELECT id, account_id, mode, to_text, cc_text, bcc_text,
+                    subject, body_html, body_plain, attachments_json,
+                    quoted_html, quoted_plain, quoted_meta_json, in_reply_to, references_header,
+                    updated_at
+             FROM local_drafts ORDER BY updated_at DESC",
+        )?;
+        let rows = stmt
+            .query_map([], |row| {
+                let att_json: String = row.get(9)?;
+                let attachments: Vec<String> = serde_json::from_str(&att_json).unwrap_or_default();
+                Ok(LocalDraft {
+                    id: row.get(0)?,
+                    account_id: row.get(1)?,
+                    mode: row.get(2)?,
+                    to_text: row.get(3)?,
+                    cc_text: row.get(4)?,
+                    bcc_text: row.get(5)?,
+                    subject: row.get(6)?,
+                    body_html: row.get(7)?,
+                    body_plain: row.get(8)?,
+                    attachments,
+                    quoted_html: row.get(10)?,
+                    quoted_plain: row.get(11)?,
+                    quoted_meta_json: row.get(12)?,
+                    in_reply_to: row.get(13)?,
+                    references_header: row.get(14)?,
+                    updated_at: row.get(15)?,
+                })
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
+    pub fn delete_draft(&self, id: &str) -> Result<(), rusqlite::Error> {
+        let conn = self.conn.lock().expect("数据库锁异常");
+        conn.execute("DELETE FROM local_drafts WHERE id = ?1", params![id])?;
+        Ok(())
+    }
 }
 
 fn normalize_subject(subject: &str) -> String {
@@ -1304,4 +1738,124 @@ fn normalize_subject(subject: &str) -> String {
         s = next;
     }
     s
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn open_temp_db(tag: &str) -> Database {
+        let mut p = std::env::temp_dir();
+        p.push(format!("hubmail_test_{tag}_{}.db", uuid::Uuid::new_v4()));
+        Database::open(&p).expect("open temp db")
+    }
+
+    fn make_account(id: &str) -> Account {
+        Account {
+            id: id.to_string(),
+            email: format!("{id}@example.com"),
+            display_name: "测试账号".to_string(),
+            provider_id: "custom".to_string(),
+            auth_type: "password".to_string(),
+            imap_host: "imap.example.com".to_string(),
+            imap_port: 993,
+            smtp_host: "smtp.example.com".to_string(),
+            smtp_port: 465,
+            use_ssl: true,
+            sort_order: 0,
+            created_at: 1000,
+        }
+    }
+
+    fn make_header(uid: u32) -> NewMessageHeader {
+        NewMessageHeader {
+            uid,
+            message_id: Some(format!("<m{uid}@example.com>")),
+            in_reply_to: None,
+            references_json: "[]".to_string(),
+            subject: format!("主题 {uid}"),
+            from_name: "发件人".to_string(),
+            from_addr: "sender@example.com".to_string(),
+            reply_to: None,
+            to_json: "[]".to_string(),
+            cc_json: "[]".to_string(),
+            date_ts: 1700000000 + uid as i64,
+            is_seen: false,
+            is_flagged: false,
+            has_attachments: false,
+        }
+    }
+
+    #[test]
+    fn stale_sync_cannot_regress_uid_validity_or_cursor() {
+        let db = open_temp_db("stale_sync");
+        let acc = make_account("acc-stale");
+        db.insert_account(&acc).unwrap();
+        let folder = db.upsert_folder(&acc.id, "收件箱", "INBOX", "inbox").unwrap();
+
+        // 较新的同步先完成：从 (0, 0) 推进到 (代次 2, 游标 9)
+        let n1 = db
+            .commit_synced_headers(&acc.id, folder.id, 0, 0, 2, false, 9, &[make_header(9)])
+            .unwrap();
+        assert_eq!(n1, 1);
+
+        // 迟到的旧同步（出发时看到 0, 0）试图写回 (代次 1, 游标 4) -> 必须被拒绝
+        let n2 = db
+            .commit_synced_headers(&acc.id, folder.id, 0, 0, 1, false, 4, &[make_header(4)])
+            .unwrap();
+        assert_eq!(n2, 0);
+
+        let updated = db.get_folder(folder.id).unwrap().unwrap();
+        assert_eq!(updated.uid_validity, 2);
+        assert_eq!(updated.last_synced_uid, 9);
+        let bounds = db.get_folder_uid_bounds(folder.id).unwrap().unwrap();
+        assert_eq!(bounds, (9, 9, 1));
+    }
+
+    #[test]
+    fn delete_account_cleans_local_drafts() {
+        let db = open_temp_db("del_drafts");
+        let acc = make_account("acc-draft");
+        db.insert_account(&acc).unwrap();
+        db.save_draft(&LocalDraft {
+            id: "d-1".to_string(),
+            account_id: acc.id.clone(),
+            mode: "reply".to_string(),
+            to_text: "a@example.com".to_string(),
+            cc_text: String::new(),
+            bcc_text: "secret@example.com".to_string(),
+            subject: "Re: 测试".to_string(),
+            body_html: "<p>正文</p>".to_string(),
+            body_plain: "正文".to_string(),
+            attachments: vec![],
+            quoted_html: Some("<p>原文</p>".to_string()),
+            quoted_plain: Some("原文".to_string()),
+            quoted_meta_json: None,
+            in_reply_to: Some("<orig@example.com>".to_string()),
+            references_header: Some("<orig@example.com>".to_string()),
+            updated_at: 2000,
+        })
+        .unwrap();
+        assert_eq!(db.list_drafts().unwrap().len(), 1);
+
+        let deleted = db.delete_account(&acc.id).unwrap();
+        assert_eq!(deleted, 1);
+        assert_eq!(db.list_drafts().unwrap().len(), 0);
+    }
+
+    #[test]
+    fn reset_account_sync_state_clears_cursor_and_messages() {
+        let db = open_temp_db("reset_sync");
+        let acc = make_account("acc-reset");
+        db.insert_account(&acc).unwrap();
+        let folder = db.upsert_folder(&acc.id, "收件箱", "INBOX", "inbox").unwrap();
+        db.commit_synced_headers(&acc.id, folder.id, 0, 0, 7, false, 10, &[make_header(10)])
+            .unwrap();
+
+        db.reset_account_sync_state(&acc.id).unwrap();
+        let f = db.get_folder(folder.id).unwrap().unwrap();
+        assert_eq!(f.uid_validity, 0);
+        assert_eq!(f.last_synced_uid, 0);
+        assert!(db.get_folder_uid_bounds(folder.id).unwrap().is_none());
+    }
 }
