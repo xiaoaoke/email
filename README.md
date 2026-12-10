@@ -2,7 +2,9 @@
 
 > 轻量、高性能、注重隐私的跨平台 PC 桌面端多账号邮箱管理工具（纯本地直连模式）。
 
-基于 **Tauri 2.0 + Rust + React + TypeScript + SQLite** 构建，安装包仅 **~5.8 MB**，零云端服务器中转，所有邮箱凭据均加密存储于操作系统凭据库，适合日常高频多账号办公与个人隐私收发。
+基于 **Tauri 2.0 + Rust + React + TypeScript + SQLite** 构建，安装包仅 **~6 MB**，零云端服务器中转，所有邮箱凭据与 OAuth 密钥均加密存储于操作系统凭据库，适合日常高频多账号办公与个人隐私收发。
+
+> 最新版本：**[v0.3.0 Releases 下载](https://github.com/xiaoaoke/email/releases/tag/v0.3.0)**（提供 Windows 64 位中文安装向导 `.exe`、`.msi` 与免安装绿色便携版）
 
 ---
 
@@ -51,6 +53,20 @@
 
 ---
 
+## 常用快捷键
+
+| 快捷键 | 功能 |
+| :--- | :--- |
+| `Ctrl + K` | 聚焦全文搜索框（支持中英文主题、发件人、摘要检索） |
+| `↑` / `↓` | 在当前邮件列表中切换上一封 / 下一封邮件 |
+| `C` | 打开写新邮件窗口 |
+| `R` | 回复当前打开的邮件 |
+| `Delete` | 删除当前选中的邮件 |
+| `Ctrl + Enter` | 在写信窗口中快捷发送邮件 |
+| `Esc` | 关闭当前弹窗（写信窗口有未保存修改时自动提醒防丢稿） |
+
+---
+
 ## 技术栈
 
 - **桌面框架**：Tauri 2.0（Windows WebView2 / 原生系统托盘 / 原生文件对话框）
@@ -68,28 +84,28 @@ email/
 ├── src/                       # React + TypeScript 前端源码
 │   ├── api/client.ts          # Tauri IPC 强类型封装
 │   ├── components/
-│   │   ├── AddAccountModal.tsx    # 添加账号弹窗（自动发现 / OAuth2 / 授权码）
-│   │   ├── ComposeModal.tsx       # 写信 / 回复 / 转发弹窗（保留原样式引用）
-│   │   ├── MailReader.tsx         # 安全沙箱阅读器、会话时间线与附件交互
+│   │   ├── AddAccountModal.tsx    # 添加/编辑账号弹窗（自动发现 / OAuth2 原地重授 / 授权码）
+│   │   ├── ComposeModal.tsx       # 写信 / 回复 / 转发（密送 / 联系人联想 / 按账号签名 / 草稿 / 防误关）
+│   │   ├── MailReader.tsx         # 安全沙箱阅读器、会话时间线、远程图片拦截与附件交互
 │   │   ├── NotifyPopup.tsx        # 右下角独立置顶新邮件品牌弹窗
 │   │   ├── RichTextEditor.tsx     # 富媒体正文编辑器
-│   │   └── SettingsModal.tsx      # 本地代理与 OAuth2 Client ID 设置
+│   │   └── SettingsModal.tsx      # 开机自启、提醒开关、按账号签名、缓存清理与代理/OAuth2 设置
 │   └── utils/mailHtml.ts      # HTML 安全清洗与样式保留
 └── src-tauri/                 # Tauri 2.0 + Rust 后端源码
     ├── tauri.conf.json        # 窗口、图标与中文安装包配置
     └── src/
         ├── lib.rs             # Tauri 入口、系统托盘、独立提醒弹窗与命令注册
-        ├── commands/mod.rs    # IPC 命令实现
+        ├── commands/mod.rs    # IPC 命令实现（同步、批量操作、草稿、联系人、自启、缓存清理）
         ├── core/
         │   ├── providers.rs   # 国内外主流邮箱预设与自动发现
         │   ├── keyring.rs     # 系统凭据管理器加密读写
         │   ├── proxy.rs       # HTTP CONNECT / SOCKS5 代理隧道
-        │   ├── oauth.rs       # OAuth2.0 PKCE 浏览器授权与令牌自动刷新
-        │   ├── imap.rs        # IMAP 增量同步、XOAUTH2、正文按需下载、状态同步
-        │   ├── idle.rs        # 后台实时推送长连接管理器
-        │   ├── smtp.rs        # SMTP 异步发信（支持多附件与 XOAUTH2）
-        │   └── mime.rs        # MIME 容错解析、乱码处理与 cid 内嵌图替换
-        └── storage/db.rs      # SQLite WAL 模式、Schema 迁移与 FTS5 索引
+        │   ├── oauth.rs       # OAuth2.0 PKCE 浏览器授权、并发刷新锁与密钥加密存储
+        │   ├── imap.rs        # IMAP 增量同步、严格 OK 校验、UIDVALIDITY 保护、批量 UID 操作
+        │   ├── idle.rs        # 后台实时推送长连接与远端删信对账
+        │   ├── smtp.rs        # SMTP 异步发信（支持密送、多附件、XOAUTH2 与代理隧道）
+        │   └── mime.rs        # MIME 容错解析、Reply-To 提取、乱码处理与 cid 内嵌图替换
+        └── storage/db.rs      # SQLite WAL 模式、Schema 迁移、FTS5 索引、本地草稿与回归测试
 ```
 
 ---
@@ -107,13 +123,19 @@ npm install
 npm run tauri dev
 ```
 
+### 运行前端检查与 Rust 回归测试
+```powershell
+npm run build
+cd src-tauri; cargo test
+```
+
 ### 构建生产安装包（Windows 中文安装向导）
 ```powershell
 npm run tauri build
 ```
 打包产物位于：
-- NSIS 中文安装向导：`src-tauri/target/release/bundle/nsis/HubMail_0.1.0_x64-setup.exe`
-- MSI 中文安装包：`src-tauri/target/release/bundle/msi/HubMail_0.1.0_x64_zh-CN.msi`
+- NSIS 中文安装向导：`src-tauri/target/release/bundle/nsis/HubMail_0.3.0_x64-setup.exe`
+- MSI 中文安装包：`src-tauri/target/release/bundle/msi/HubMail_0.3.0_x64_zh-CN.msi`
 - 独立绿色可执行文件：`src-tauri/target/release/email-client.exe`
 
 ---
@@ -121,5 +143,6 @@ npm run tauri build
 ## 隐私与安全说明
 
 1. **纯本地直连**：所有邮件收发仅在你的设备与目标邮件服务商服务器之间直连完成，不经过任何第三方中转服务器。
-2. **凭据零明文落库**：邮箱密码、授权码与 OAuth2 Refresh Token 全部通过 `keyring` 加密存入 **Windows 凭据管理器（Credential Manager）**，本地 SQLite 数据库仅保存非敏感元数据。
-3. **打包数据隔离**：构建生成的安装包与可执行文件仅包含程序代码与静态资源，绝不包含开发者本机的任何账号、凭据或邮件缓存（本地数据位于 `%APPDATA%\com.local.emailclient`）。
+2. **凭据零明文落库**：邮箱密码、授权码、OAuth2 Refresh Token 与 Google Client Secret 全部通过 `keyring` 加密存入 **Windows 凭据管理器（Credential Manager）**，本地 SQLite 数据库仅保存非敏感元数据。
+3. **阅读与附件防护**：默认拦截外部远程追踪图片（可单封放行或按需在设置中开启），正文严格在禁用脚本的沙箱 `iframe` 中渲染，禁止直接运行 `.exe` / `.bat` / `.ps1` 等高危可执行附件。
+4. **打包数据隔离**：构建生成的安装包与可执行文件仅包含程序代码与静态资源，绝不包含开发者本机的任何账号、凭据或邮件缓存（本地数据位于 `%APPDATA%\com.local.emailclient`）。
