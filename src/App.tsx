@@ -757,35 +757,30 @@ export default function App() {
     };
   }, [view, searchQuery, refreshSidebar, refreshMessages, playNotifySound, showToast]);
 
-  // 兜底轻量轮询（每 60 秒）+ 窗口重新聚焦时静默检查，防止不支持 IDLE 的服务器漏信
+  // 收件箱已由 Rust 后台复用长连接（零重复 LOGIN）实时值守；
+  // 仅在窗口重新聚焦且距离上次兜底同步超过 5 分钟时轻度补扫一次，彻底避免多账号高频登录触发邮局限流
   useEffect(() => {
     if (!isTauriRuntime() || accounts.length === 0) return;
     let lastFocusSync = Date.now();
 
-    const silentSync = () => {
-      void syncAccount()
-        .then(async (res) => {
-          if (res.newMessages > 0) {
-            await refreshSidebar();
-            if (!searchQuery.trim()) await refreshMessages(view);
-            playNotifySound();
-            showToast(`收到 ${res.newMessages} 封新邮件`);
-          }
-        })
-        .catch(() => {});
-    };
-
-    const timer = setInterval(silentSync, 60_000);
     const onFocus = () => {
       const now = Date.now();
-      if (now - lastFocusSync > 15_000) {
+      if (now - lastFocusSync > 5 * 60_000) {
         lastFocusSync = now;
-        silentSync();
+        void syncAccount()
+          .then(async (res) => {
+            if (res.newMessages > 0) {
+              await refreshSidebar();
+              if (!searchQuery.trim()) await refreshMessages(view);
+              playNotifySound();
+              showToast(`收到 ${res.newMessages} 封新邮件`);
+            }
+          })
+          .catch(() => {});
       }
     };
     window.addEventListener("focus", onFocus);
     return () => {
-      clearInterval(timer);
       window.removeEventListener("focus", onFocus);
     };
   }, [accounts.length, view, searchQuery, refreshSidebar, refreshMessages, showToast, playNotifySound]);

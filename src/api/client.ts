@@ -332,6 +332,7 @@ export interface CacheStats {
 export interface AppPreferences {
   autostart: boolean;
   notifyPopupEnabled: boolean;
+  syncIntervalSecs: number;
 }
 
 export const saveDraft = (input: SaveDraftInput) =>

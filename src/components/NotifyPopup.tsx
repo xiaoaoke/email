@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
+import { getCurrentWindow } from "@tauri-apps/api/window";
 import { X } from "lucide-react";
 
 interface PopupPayload {
@@ -186,11 +187,22 @@ export default function NotifyPopup() {
   const timerRef = useRef<number | null>(null);
   const hoveredRef = useRef(false);
 
+  const dismissNow = () => {
+    hoveredRef.current = false;
+    if (timerRef.current) {
+      window.clearTimeout(timerRef.current);
+      timerRef.current = null;
+    }
+    void invoke("dismiss_popup").catch(() => {
+      void getCurrentWindow().hide().catch(() => {});
+    });
+  };
+
   const scheduleDismiss = () => {
     if (timerRef.current) window.clearTimeout(timerRef.current);
     timerRef.current = window.setTimeout(() => {
       if (!hoveredRef.current) {
-        void invoke("dismiss_popup");
+        dismissNow();
       }
     }, 7000);
   };
@@ -198,6 +210,7 @@ export default function NotifyPopup() {
   useEffect(() => {
     void invoke<PopupPayload | null>("get_latest_popup").then((payload) => {
       if (payload) {
+        hoveredRef.current = false;
         setData(payload);
         scheduleDismiss();
       }
@@ -205,6 +218,7 @@ export default function NotifyPopup() {
 
     let unlisten: (() => void) | null = null;
     void listen<PopupPayload>("popup-mail-alert", (event) => {
+      hoveredRef.current = false;
       setData(event.payload);
       scheduleDismiss();
     }).then((fn) => {
@@ -218,12 +232,24 @@ export default function NotifyPopup() {
   }, []);
 
   const handleOpenMain = () => {
+    hoveredRef.current = false;
+    if (timerRef.current) {
+      window.clearTimeout(timerRef.current);
+      timerRef.current = null;
+    }
     void invoke("open_main_from_popup");
   };
 
-  const handleDismiss = (e: React.MouseEvent) => {
+  const handleDismissPointerDown = (e: React.PointerEvent) => {
     e.stopPropagation();
-    void invoke("dismiss_popup");
+    e.preventDefault();
+    dismissNow();
+  };
+
+  const handleDismissClick = (e: React.MouseEvent) => {
+    e.stopPropagation();
+    e.preventDefault();
+    dismissNow();
   };
 
   const sender = data?.latestFrom || data?.latestFromAddr || "新邮件";
@@ -250,9 +276,11 @@ export default function NotifyPopup() {
         </span>
         <button
           type="button"
-          onClick={handleDismiss}
+          onPointerDown={handleDismissPointerDown}
+          onClick={handleDismissClick}
           aria-label="关闭通知"
-          className="shrink-0 cursor-pointer rounded p-0.5 text-slate-400 transition hover:bg-slate-100 hover:text-slate-700"
+          title="关闭通知"
+          className="flex h-7 w-7 -mr-1.5 -mt-1 shrink-0 cursor-pointer items-center justify-center rounded-md text-slate-400 transition hover:bg-slate-200/80 hover:text-slate-700"
         >
           <X className="h-4 w-4" />
         </button>

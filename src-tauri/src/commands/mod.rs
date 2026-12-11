@@ -1599,6 +1599,12 @@ pub struct CacheStats {
 pub struct AppPreferences {
     pub autostart: bool,
     pub notify_popup_enabled: bool,
+    #[serde(default = "default_sync_interval_secs")]
+    pub sync_interval_secs: u64,
+}
+
+fn default_sync_interval_secs() -> u64 {
+    20
 }
 
 #[tauri::command]
@@ -1799,9 +1805,18 @@ pub fn get_app_preferences(state: State<'_, AppState>) -> Result<AppPreferences,
         .flatten()
         .map(|v| v != "false")
         .unwrap_or(true);
+    let sync_interval_secs = state
+        .db
+        .get_setting("sync_interval_secs")
+        .ok()
+        .flatten()
+        .and_then(|s| s.parse::<u64>().ok())
+        .map(|v| v.clamp(15, 120))
+        .unwrap_or(20);
     Ok(AppPreferences {
         autostart: read_windows_autostart(),
         notify_popup_enabled,
+        sync_interval_secs,
     })
 }
 
@@ -1822,6 +1837,11 @@ pub fn save_app_preferences(
             },
         )
         .map_err(|e| format!("保存提醒设置失败: {e}"))?;
+    let clamped_interval = prefs.sync_interval_secs.clamp(15, 120);
+    state
+        .db
+        .set_setting("sync_interval_secs", &clamped_interval.to_string())
+        .map_err(|e| format!("保存同步频率失败: {e}"))?;
     Ok(())
 }
 

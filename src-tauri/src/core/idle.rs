@@ -34,19 +34,33 @@ impl IdleManager {
     pub fn start_all(&self, app: AppHandle) {
         let state = app.state::<AppState>();
         if let Ok(accounts) = state.db.list_accounts() {
-            for acc in accounts {
-                self.start_for_account(app.clone(), acc.id);
+            for (idx, acc) in accounts.into_iter().enumerate() {
+                // 多账号启动错峰（每号间隔 1.5 秒），避免同 IP 瞬时并发 LOGIN 触发邮局频控
+                let delay = Duration::from_millis((idx as u64) * 1500);
+                self.start_for_account_with_delay(app.clone(), acc.id, delay);
             }
         }
     }
 
     pub fn start_for_account(&self, app: AppHandle, account_id: String) {
+        self.start_for_account_with_delay(app, account_id, Duration::ZERO);
+    }
+
+    fn start_for_account_with_delay(
+        &self,
+        app: AppHandle,
+        account_id: String,
+        initial_delay: Duration,
+    ) {
         let mut guard = self.tasks.lock().expect("IdleManager 锁异常");
         if let Some(old) = guard.remove(&account_id) {
             old.abort();
         }
         let aid = account_id.clone();
         let handle = tauri::async_runtime::spawn(async move {
+            if !initial_delay.is_zero() {
+                tokio::time::sleep(initial_delay).await;
+            }
             run_idle_loop(app, aid).await;
         });
         guard.insert(account_id, handle);
@@ -111,8 +125,19 @@ fn emit_and_notify(
     let _ = app.emit("mail-updated", payload);
 }
 
+fn read_sync_interval_secs(app: &AppHandle) -> u64 {
+    app.state::<AppState>()
+        .db
+        .get_setting("sync_interval_secs")
+        .ok()
+        .flatten()
+        .and_then(|s| s.parse::<u64>().ok())
+        .map(|v| v.clamp(15, 120))
+        .unwrap_or(20)
+}
+
 async fn run_idle_loop(app: AppHandle, account_id: String) {
-    let mut backoff_secs = 3u64;
+    let mut backoff_secs = 5u64;
 
     loop {
         let (account, proxy_cfg) = {
@@ -130,7 +155,7 @@ async fn run_idle_loop(app: AppHandle, account_id: String) {
             match oauth::resolve_credential(&state.db, &account, &proxy_cfg).await {
                 Ok(c) => c,
                 Err(_) => {
-                    tokio::time::sleep(Duration::from_secs(15)).await;
+                    tokio::time::sleep(Duration::from_secs(20)).await;
                     continue;
                 }
             }
@@ -147,17 +172,17 @@ async fn run_idle_loop(app: AppHandle, account_id: String) {
         .await
         {
             Ok(s) => {
-                backoff_secs = 3;
+                backoff_secs = 5;
                 s
             }
             Err(_) => {
                 tokio::time::sleep(Duration::from_secs(backoff_secs)).await;
-                backoff_secs = (backoff_secs * 2).min(30);
+                backoff_secs = (backoff_secs * 2).min(60);
                 continue;
             }
         };
 
-        // 1. 建连后立刻做一次收件箱增量同步
+        // 1. 建连后立刻做一次收件箱增量同步（此时已 SELECT INBOX）
         if let Ok((new_count, latest_from, latest_from_addr, latest_subject)) =
             sync_inbox_once(&app, &account.id, &mut session, true).await
         {
@@ -173,33 +198,19 @@ async fn run_idle_loop(app: AppHandle, account_id: String) {
             );
         }
 
-        // 2. 长连接 IDLE 监听：支持实时推送的服务器秒级唤醒；不主动推送的服务器最多 10 秒唤醒检查一次
+        // 2. 复用长连接 IDLE 监听：支持实时推送的服务器秒级唤醒；不主动推送的服务器按配置间隔（默认 20 秒）轻量检查，全程零重复 LOGIN
         let mut tick: u32 = 0;
         loop {
             tick = tick.wrapping_add(1);
-            let inbox_remote = {
-                let state = app.state::<AppState>();
-                state
-                    .db
-                    .find_folder_by_role(&account.id, "inbox")
-                    .ok()
-                    .flatten()
-                    .map(|f| f.remote_name)
-                    .unwrap_or_else(|| "INBOX".to_string())
-            };
-
-            if session.select(&inbox_remote).await.is_err() {
-                break;
-            }
+            let interval_secs = read_sync_interval_secs(&app);
 
             let mut idle = session.idle();
             if idle.init().await.is_err() {
-                // 不支持 IDLE 的服务器：在同一长连接上每 10 秒检查一次，无需重复登录
-                tokio::time::sleep(Duration::from_secs(10)).await;
+                tokio::time::sleep(Duration::from_secs(interval_secs)).await;
                 break;
             }
-
-            let (idle_wait, _interrupt) = idle.wait_with_timeout(Duration::from_secs(10));
+            let (idle_wait, _interrupt) =
+                idle.wait_with_timeout(Duration::from_secs(interval_secs));
             let wait_res = idle_wait.await;
 
             session = match idle.done().await {
@@ -211,8 +222,8 @@ async fn run_idle_loop(app: AppHandle, account_id: String) {
                 break;
             }
 
-            // 每 6 轮（约 1 分钟）附带刷新一次最近已读/星标标志，其余每 10 秒只做极轻量新邮件检查
-            let sync_flags = tick % 6 == 0;
+            // 每 9 轮（默认约 3 分钟）附带同步一次最近已读/星标标志及远端删信对账，平时仅做极轻量新邮件检查
+            let sync_flags = tick % 9 == 0;
             match sync_inbox_once(&app, &account.id, &mut session, sync_flags).await {
                 Ok((new_count, latest_from, latest_from_addr, latest_subject)) => {
                     emit_and_notify(
@@ -230,7 +241,8 @@ async fn run_idle_loop(app: AppHandle, account_id: String) {
             }
         }
 
-        tokio::time::sleep(Duration::from_secs(2)).await;
+        tokio::time::sleep(Duration::from_secs(backoff_secs)).await;
+        backoff_secs = (backoff_secs * 2).min(60);
     }
 }
 

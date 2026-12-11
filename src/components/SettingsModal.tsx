@@ -85,6 +85,7 @@ export default function SettingsModal({
   const [soundDraft, setSoundDraft] = useState(notifySoundEnabled);
   const [autostartDraft, setAutostartDraft] = useState(false);
   const [popupDraft, setPopupDraft] = useState(true);
+  const [syncIntervalDraft, setSyncIntervalDraft] = useState(20);
   const [signatureTarget, setSignatureTarget] = useState<string>("__global__");
   const [signatureDraft, setSignatureDraft] = useState(mailSignature);
   const [accountSigsDraft, setAccountSigsDraft] =
@@ -118,6 +119,7 @@ export default function SettingsModal({
       .then((p) => {
         setAutostartDraft(p.autostart);
         setPopupDraft(p.notifyPopupEnabled);
+        setSyncIntervalDraft(p.syncIntervalSecs || 20);
       })
       .catch(() => {});
     void getCacheStats()
@@ -290,6 +292,7 @@ export default function SettingsModal({
       await saveAppPreferences({
         autostart: autostartDraft,
         notifyPopupEnabled: popupDraft,
+        syncIntervalSecs: syncIntervalDraft,
       });
       onChangeAutoLoadRemoteImages(remoteImagesDraft);
       onChangeNotifySoundEnabled(soundDraft);
@@ -392,6 +395,19 @@ export default function SettingsModal({
                   onChange={(e) => setSoundDraft(e.target.checked)}
                   className="h-4 w-4 accent-blue-600"
                 />
+              </label>
+              <label className="flex items-center justify-between pt-1">
+                <span>后台长连接检查频率（零重复登录防限流）</span>
+                <select
+                  value={syncIntervalDraft}
+                  onChange={(e) => setSyncIntervalDraft(Number(e.target.value))}
+                  className="rounded-md border border-slate-300 bg-white px-2 py-1 text-xs text-slate-700 outline-none focus:border-blue-600"
+                >
+                  <option value={15}>15 秒（极速）</option>
+                  <option value={20}>20 秒（推荐均衡）</option>
+                  <option value={30}>30 秒（多账号防限流）</option>
+                  <option value={60}>60 秒（超低频省流）</option>
+                </select>
               </label>
             </div>
           </section>
