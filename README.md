@@ -1,10 +1,10 @@
-# 聚邮 HubMail
+# 聚邮
 
 > 轻量、高性能、注重隐私的跨平台 PC 桌面端多账号邮箱管理工具（纯本地直连模式）。
 
-基于 **Tauri 2.0 + Rust + React + TypeScript + SQLite** 构建，安装包仅 **~6 MB**，零云端服务器中转，所有邮箱凭据与 OAuth 密钥均加密存储于操作系统凭据库，适合日常高频多账号办公与个人隐私收发。
+基于 **Tauri 2.0 + Rust + React + TypeScript + SQLite** 构建，安装包仅 **~3 MB**（绿色单文件仅 **~7.6 MB**），零云端服务器中转，所有邮箱凭据与 OAuth 密钥均加密存储于操作系统凭据库，适合日常高频多账号办公与个人隐私收发。
 
-> 最新版本：**[v0.3.3 Releases 下载](https://github.com/xiaoaoke/email/releases/tag/v0.3.3)**（提供 Windows 64 位中文安装向导 `.exe`、`.msi` 与免安装绿色便携版）
+> 最新版本：**[v0.3.4 Releases 下载](https://github.com/xiaoaoke/email/releases/tag/v0.3.4)**（提供 Windows 64 位中文安装向导 `.exe`、`.msi` 与免安装绿色便携版）
 
 ---
 
@@ -135,8 +135,8 @@ cd src-tauri; cargo test
 npm run tauri build
 ```
 打包产物位于：
-- NSIS 中文安装向导：`src-tauri/target/release/bundle/nsis/HubMail_0.3.3_x64-setup.exe`
-- MSI 中文安装包：`src-tauri/target/release/bundle/msi/HubMail_0.3.3_x64_zh-CN.msi`
+- NSIS 中文安装向导：`src-tauri/target/release/bundle/nsis/聚邮_0.3.4_x64-setup.exe`
+- MSI 中文安装包：`src-tauri/target/release/bundle/msi/聚邮_0.3.4_x64_zh-CN.msi`
 - 独立绿色可执行文件：`src-tauri/target/release/email-client.exe`
 
 ---

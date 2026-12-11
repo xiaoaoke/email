@@ -634,10 +634,10 @@ export default function ComposeModal({
           </div>
         </div>
 
-        {/* 富媒体编辑器 + 保留原样式的引用区 */}
-        <div className="flex-1 overflow-y-auto">
+        {/* 固定富媒体工具栏 + 独立滚动的正文与引用区 */}
+        <div className="flex min-h-0 flex-1 flex-col">
           {draft?.forwardAttachmentsHint && (
-            <div className="border-b border-amber-200 bg-amber-50 px-5 py-2 text-xs text-amber-900">
+            <div className="shrink-0 border-b border-amber-200 bg-amber-50 px-5 py-2 text-xs text-amber-900">
               {draft.forwardAttachmentsHint}
             </div>
           )}
@@ -650,49 +650,49 @@ export default function ComposeModal({
             }
             onPickAttachments={() => void handlePickAttachments()}
             onNotifyError={(msg) => setErrorMsg(msg)}
-          />
-
-          {includeQuote && (quotedRendered || draft?.quotedPlain) && (
-            <div className="mx-5 mb-5 overflow-hidden rounded-lg border border-slate-200 bg-slate-50/60">
-              <div className="flex items-center justify-between border-b border-slate-200/80 bg-slate-50 px-3.5 py-2 text-xs text-slate-600">
-                <div className="space-y-0.5">
-                  <div className="font-semibold text-slate-700">
-                    {draft?.quotedMeta?.label ?? "原始邮件"}
-                  </div>
-                  {draft?.quotedMeta && (
-                    <div className="text-[11px] text-slate-500">
-                      发件人：{draft.quotedMeta.from} · {draft.quotedMeta.date}
+          >
+            {includeQuote && (quotedRendered || draft?.quotedPlain) && (
+              <div className="mx-5 mb-5 overflow-hidden rounded-lg border border-slate-200 bg-slate-50/60">
+                <div className="flex items-center justify-between border-b border-slate-200/80 bg-slate-50 px-3.5 py-2 text-xs text-slate-600">
+                  <div className="space-y-0.5">
+                    <div className="font-semibold text-slate-700">
+                      {draft?.quotedMeta?.label ?? "原始邮件"}
                     </div>
-                  )}
+                    {draft?.quotedMeta && (
+                      <div className="text-[11px] text-slate-500">
+                        发件人：{draft.quotedMeta.from} · {draft.quotedMeta.date}
+                      </div>
+                    )}
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => setIncludeQuote(false)}
+                    title="移除引用原文"
+                    aria-label="移除引用原文"
+                    className="cursor-pointer rounded p-1 text-slate-400 transition hover:bg-rose-50 hover:text-rose-600"
+                  >
+                    <Trash2 className="h-3.5 w-3.5" />
+                  </button>
                 </div>
-                <button
-                  type="button"
-                  onClick={() => setIncludeQuote(false)}
-                  title="移除引用原文"
-                  aria-label="移除引用原文"
-                  className="cursor-pointer rounded p-1 text-slate-400 transition hover:bg-rose-50 hover:text-rose-600"
-                >
-                  <Trash2 className="h-3.5 w-3.5" />
-                </button>
-              </div>
 
-              {quotedRendered ? (
-                <iframe
-                  ref={quoteIframeRef}
-                  title="原始邮件引用"
-                  sandbox="allow-same-origin"
-                  srcDoc={quotedRendered.html}
-                  onLoad={handleQuoteIframeLoad}
-                  style={{ height: `${quoteHeight}px` }}
-                  className="w-full border-0 bg-white"
-                />
-              ) : (
-                <pre className="whitespace-pre-wrap bg-white p-4 font-sans text-xs leading-relaxed text-slate-600">
-                  {draft?.quotedPlain}
-                </pre>
-              )}
-            </div>
-          )}
+                {quotedRendered ? (
+                  <iframe
+                    ref={quoteIframeRef}
+                    title="原始邮件引用"
+                    sandbox="allow-same-origin"
+                    srcDoc={quotedRendered.html}
+                    onLoad={handleQuoteIframeLoad}
+                    style={{ height: `${quoteHeight}px` }}
+                    className="w-full border-0 bg-white"
+                  />
+                ) : (
+                  <pre className="whitespace-pre-wrap bg-white p-4 font-sans text-xs leading-relaxed text-slate-600">
+                    {draft?.quotedPlain}
+                  </pre>
+                )}
+              </div>
+            )}
+          </RichTextEditor>
         </div>
 
         {/* 已选附件列表 */}

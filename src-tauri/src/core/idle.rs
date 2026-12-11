@@ -15,6 +15,7 @@ pub struct MailUpdatedPayload {
     pub account_email: String,
     pub account_name: String,
     pub new_messages: usize,
+    pub latest_message_id: Option<i64>,
     pub latest_from: Option<String>,
     pub latest_from_addr: Option<String>,
     pub latest_subject: Option<String>,
@@ -74,12 +75,13 @@ impl IdleManager {
     }
 }
 
-fn emit_and_notify(
+pub fn emit_and_notify(
     app: &AppHandle,
     account_id: &str,
     account_email: &str,
     account_name: &str,
     new_messages: usize,
+    latest_message_id: Option<i64>,
     latest_from: Option<String>,
     latest_from_addr: Option<String>,
     latest_subject: Option<String>,
@@ -93,6 +95,7 @@ fn emit_and_notify(
         account_email: account_email.to_string(),
         account_name: account_name.to_string(),
         new_messages,
+        latest_message_id,
         latest_from: latest_from.clone(),
         latest_from_addr,
         latest_subject: latest_subject.clone(),
@@ -182,8 +185,32 @@ async fn run_idle_loop(app: AppHandle, account_id: String) {
             }
         };
 
+        // 0. 若该账号本地尚无收件箱记录（如导入备份后首次启动），先自动拉取远端文件夹列表
+        let has_inbox = {
+            let state = app.state::<AppState>();
+            state
+                .db
+                .find_folder_by_role(&account.id, "inbox")
+                .ok()
+                .flatten()
+                .is_some()
+        };
+        if !has_inbox {
+            if let Ok(remote_folders) = imap::fetch_remote_folders(&mut session).await {
+                let state = app.state::<AppState>();
+                for rf in remote_folders {
+                    let _ = state.db.upsert_folder(
+                        &account.id,
+                        &rf.display_name,
+                        &rf.remote_name,
+                        &rf.role,
+                    );
+                }
+            }
+        }
+
         // 1. 建连后立刻做一次收件箱增量同步（此时已 SELECT INBOX）
-        if let Ok((new_count, latest_from, latest_from_addr, latest_subject)) =
+        if let Ok((new_count, latest_msg_id, latest_from, latest_from_addr, latest_subject)) =
             sync_inbox_once(&app, &account.id, &mut session, true).await
         {
             emit_and_notify(
@@ -192,6 +219,7 @@ async fn run_idle_loop(app: AppHandle, account_id: String) {
                 &account.email,
                 &account.display_name,
                 new_count,
+                latest_msg_id,
                 latest_from,
                 latest_from_addr,
                 latest_subject,
@@ -225,13 +253,14 @@ async fn run_idle_loop(app: AppHandle, account_id: String) {
             // 每 9 轮（默认约 3 分钟）附带同步一次最近已读/星标标志及远端删信对账，平时仅做极轻量新邮件检查
             let sync_flags = tick % 9 == 0;
             match sync_inbox_once(&app, &account.id, &mut session, sync_flags).await {
-                Ok((new_count, latest_from, latest_from_addr, latest_subject)) => {
+                Ok((new_count, latest_msg_id, latest_from, latest_from_addr, latest_subject)) => {
                     emit_and_notify(
                         &app,
                         &account.id,
                         &account.email,
                         &account.display_name,
                         new_count,
+                        latest_msg_id,
                         latest_from,
                         latest_from_addr,
                         latest_subject,
@@ -251,12 +280,18 @@ async fn sync_inbox_once(
     account_id: &str,
     session: &mut imap::ImapSession,
     refresh_flags: bool,
-) -> anyhow::Result<(usize, Option<String>, Option<String>, Option<String>)> {
+) -> anyhow::Result<(
+    usize,
+    Option<i64>,
+    Option<String>,
+    Option<String>,
+    Option<String>,
+)> {
     let inbox_id = {
         let state = app.state::<AppState>();
         match state.db.find_folder_by_role(account_id, "inbox")? {
             Some(f) => f.id,
-            None => return Ok((0, None, None, None)),
+            None => return Ok((0, None, None, None, None)),
         }
     };
 
@@ -268,7 +303,7 @@ async fn sync_inbox_once(
         let state = app.state::<AppState>();
         match state.db.get_folder(inbox_id)? {
             Some(f) => f,
-            None => return Ok((0, None, None, None)),
+            None => return Ok((0, None, None, None, None)),
         }
     };
 
@@ -317,6 +352,7 @@ async fn sync_inbox_once(
                                 account_email: String::new(),
                                 account_name: String::new(),
                                 new_messages: 0,
+                                latest_message_id: None,
                                 latest_from: None,
                                 latest_from_addr: None,
                                 latest_subject: None,
@@ -328,18 +364,32 @@ async fn sync_inbox_once(
         }
     }
 
-    let (latest_from, latest_from_addr, latest_subject) = match latest_header {
-        Some(h) if inserted > 0 => (
-            Some(if h.from_name.is_empty() {
-                h.from_addr.clone()
-            } else {
-                h.from_name
-            }),
-            Some(h.from_addr),
-            Some(h.subject),
-        ),
-        _ => (None, None, None),
+    let (latest_msg_id, latest_from, latest_from_addr, latest_subject) = match latest_header {
+        Some(h) if inserted > 0 => {
+            let msg_id = state
+                .db
+                .get_message_id_by_uid(inbox_folder.id, h.uid)
+                .ok()
+                .flatten();
+            (
+                msg_id,
+                Some(if h.from_name.is_empty() {
+                    h.from_addr.clone()
+                } else {
+                    h.from_name
+                }),
+                Some(h.from_addr),
+                Some(h.subject),
+            )
+        }
+        _ => (None, None, None, None),
     };
 
-    Ok((inserted, latest_from, latest_from_addr, latest_subject))
+    Ok((
+        inserted,
+        latest_msg_id,
+        latest_from,
+        latest_from_addr,
+        latest_subject,
+    ))
 }

@@ -27,6 +27,7 @@ interface RichTextEditorProps {
   placeholder: string;
   onPickAttachments: () => void;
   onNotifyError?: (msg: string) => void;
+  children?: React.ReactNode;
 }
 
 const TEXT_COLORS = [
@@ -111,6 +112,7 @@ export default function RichTextEditor({
   placeholder,
   onPickAttachments,
   onNotifyError,
+  children,
 }: RichTextEditorProps) {
   const imageInputRef = useRef<HTMLInputElement>(null);
   const savedRangeRef = useRef<Range | null>(null);
@@ -245,7 +247,7 @@ export default function RichTextEditor({
     "cursor-pointer rounded p-1.5 text-slate-600 transition hover:bg-slate-200/80 hover:text-slate-900 focus-visible:outline-2 focus-visible:outline-blue-600";
 
   return (
-    <div className="flex flex-col">
+    <div className="flex min-h-0 flex-1 flex-col">
       {/* 隐藏的本地图片选择器 */}
       <input
         ref={imageInputRef}
@@ -261,8 +263,8 @@ export default function RichTextEditor({
         }}
       />
 
-      {/* 富媒体工具栏（滚动时吸顶） */}
-      <div className="sticky top-0 z-20 flex flex-wrap items-center gap-1 border-b border-slate-200 bg-slate-50 px-4 py-1.5">
+      {/* 富媒体工具栏（固定在滚动区上方，绝不随正文或引用原文上滑） */}
+      <div className="relative z-20 flex shrink-0 flex-wrap items-center gap-1 border-b border-slate-200 bg-slate-50 px-4 py-1.5">
         {/* 撤销 / 重做 */}
         <button
           type="button"
@@ -643,29 +645,33 @@ export default function RichTextEditor({
         </button>
       </div>
 
-      {/* 富媒体正文编辑区（支持粘贴截图与拖拽图片） */}
-      <div
-        onDragOver={(e) => {
-          e.preventDefault();
-          setIsDraggingImage(true);
-        }}
-        onDragLeave={() => setIsDraggingImage(false)}
-        onDrop={handleDrop}
-        className={`relative px-6 py-5 transition ${
-          isDraggingImage ? "bg-blue-50/60 ring-2 ring-inset ring-blue-400" : ""
-        }`}
-      >
+      {/* 可滚动正文与引用原文区域 */}
+      <div className="flex-1 overflow-y-auto">
+        {/* 富媒体正文编辑区（支持粘贴截图与拖拽图片） */}
         <div
-          ref={editorRef}
-          contentEditable
-          suppressContentEditableWarning
-          onPaste={handlePaste}
-          onClick={() => {
-            if (openPopover) setOpenPopover(null);
+          onDragOver={(e) => {
+            e.preventDefault();
+            setIsDraggingImage(true);
           }}
-          data-placeholder={placeholder}
-          className="mail-editor min-h-56 whitespace-pre-wrap text-sm leading-relaxed text-slate-900 outline-none"
-        />
+          onDragLeave={() => setIsDraggingImage(false)}
+          onDrop={handleDrop}
+          className={`relative px-6 py-5 transition ${
+            isDraggingImage ? "bg-blue-50/60 ring-2 ring-inset ring-blue-400" : ""
+          }`}
+        >
+          <div
+            ref={editorRef}
+            contentEditable
+            suppressContentEditableWarning
+            onPaste={handlePaste}
+            onClick={() => {
+              if (openPopover) setOpenPopover(null);
+            }}
+            data-placeholder={placeholder}
+            className="mail-editor min-h-56 whitespace-pre-wrap text-sm leading-relaxed text-slate-900 outline-none"
+          />
+        </div>
+        {children}
       </div>
     </div>
   );

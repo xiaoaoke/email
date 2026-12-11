@@ -1,4 +1,4 @@
-use crate::core::{imap, keyring, mime, oauth, providers, proxy, smtp};
+use crate::core::{idle, imap, keyring, mime, oauth, providers, proxy, smtp};
 use crate::storage::db::{
     Account, AttachmentListItem, ContactSuggestion, Folder, LocalDraft, MessageDetail,
     MessageSummary, ThreadItem,
@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::time::{SystemTime, UNIX_EPOCH};
-use tauri::{AppHandle, Manager, State};
+use tauri::{AppHandle, Emitter, Manager, State};
 use tauri_plugin_opener::OpenerExt;
 use uuid::Uuid;
 
@@ -590,6 +590,7 @@ pub fn list_folders(
 
 #[tauri::command]
 pub async fn sync_account(
+    app: AppHandle,
     state: State<'_, AppState>,
     account_id: Option<String>,
     folder_id: Option<i64>,
@@ -692,6 +693,40 @@ pub async fn sync_account(
                     ) {
                         synced_folders += 1;
                         new_messages += count;
+                        // 任何通道同步收件箱发现新邮件（非首次全量初始化），均统一触发弹窗与声音提醒，避免被抢跑吞掉
+                        if count > 0
+                            && fresh_folder.role == "inbox"
+                            && fresh_folder.last_synced_uid > 0
+                        {
+                            let latest = sync_res
+                                .headers
+                                .iter()
+                                .max_by_key(|h| (h.date_ts, h.uid));
+                            let latest_msg_id = latest.and_then(|h| {
+                                state
+                                    .db
+                                    .get_message_id_by_uid(fresh_folder.id, h.uid)
+                                    .ok()
+                                    .flatten()
+                            });
+                            idle::emit_and_notify(
+                                &app,
+                                &account.id,
+                                &account.email,
+                                &account.display_name,
+                                count,
+                                latest_msg_id,
+                                latest.map(|h| {
+                                    if h.from_name.is_empty() {
+                                        h.from_addr.clone()
+                                    } else {
+                                        h.from_name.clone()
+                                    }
+                                }),
+                                latest.map(|h| h.from_addr.clone()),
+                                latest.map(|h| h.subject.clone()),
+                            );
+                        }
                     }
                     // 轻量同步最近已有邮件的已读/星标标志（保持多端状态一致）
                     if !sync_res.reset_folder {
@@ -1300,8 +1335,21 @@ pub fn get_latest_popup(
 }
 
 #[tauri::command]
-pub fn open_main_from_popup(app: AppHandle) {
+pub fn open_main_from_popup(
+    app: AppHandle,
+    message_id: Option<i64>,
+    account_id: Option<String>,
+) {
     crate::restore_main_window(&app);
+    if let Some(main_win) = app.get_webview_window("main") {
+        let _ = main_win.emit(
+            "open-mail-from-popup",
+            serde_json::json!({
+                "messageId": message_id,
+                "accountId": account_id,
+            }),
+        );
+    }
 }
 
 #[tauri::command]

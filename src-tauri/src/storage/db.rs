@@ -1758,6 +1758,21 @@ impl Database {
         Ok(rows)
     }
 
+    /// 根据 (folder_id, uid) 查询本地邮件主键 ID
+    pub fn get_message_id_by_uid(
+        &self,
+        folder_id: i64,
+        uid: u32,
+    ) -> Result<Option<i64>, rusqlite::Error> {
+        let conn = self.conn.lock().expect("数据库锁异常");
+        conn.query_row(
+            "SELECT id FROM messages WHERE folder_id = ?1 AND uid = ?2",
+            params![folder_id, uid as i64],
+            |row| row.get(0),
+        )
+        .optional()
+    }
+
     /// 清理本地正文与附件缓存记录（保留账号、文件夹与邮件列表索引）
     pub fn clear_body_cache_records(&self) -> Result<(), rusqlite::Error> {
         let mut conn = self.conn.lock().expect("数据库锁异常");

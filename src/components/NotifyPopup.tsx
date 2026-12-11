@@ -9,6 +9,7 @@ interface PopupPayload {
   accountEmail: string;
   accountName: string;
   newMessages: number;
+  latestMessageId?: number | null;
   latestFrom: string | null;
   latestFromAddr: string | null;
   latestSubject: string | null;
@@ -237,7 +238,10 @@ export default function NotifyPopup() {
       window.clearTimeout(timerRef.current);
       timerRef.current = null;
     }
-    void invoke("open_main_from_popup");
+    void invoke("open_main_from_popup", {
+      messageId: data?.latestMessageId ?? null,
+      accountId: data?.accountId ?? null,
+    });
   };
 
   const handleDismissPointerDown = (e: React.PointerEvent) => {
@@ -255,7 +259,7 @@ export default function NotifyPopup() {
   const sender = data?.latestFrom || data?.latestFromAddr || "新邮件";
   const subject =
     data?.latestSubject || `您有 ${data?.newMessages ?? 1} 封未读邮件`;
-  const accountLabel = data?.accountName || data?.accountEmail || "聚邮 HubMail";
+  const accountLabel = data?.accountName || data?.accountEmail || "聚邮";
 
   return (
     <div
@@ -265,6 +269,11 @@ export default function NotifyPopup() {
       onMouseLeave={() => {
         hoveredRef.current = false;
         scheduleDismiss();
+      }}
+      onPointerDown={(e) => {
+        if (e.button === 0) {
+          handleOpenMain();
+        }
       }}
       onClick={handleOpenMain}
       className="flex h-screen w-screen cursor-pointer flex-col justify-between bg-white px-4 py-3 text-slate-900 transition hover:bg-slate-50/80 select-none"

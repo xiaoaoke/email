@@ -250,7 +250,7 @@ pub async fn authorize_in_browser(
     }
 
     let success_html = if oauth_err.is_none() && code.is_some() {
-        "<!doctype html><meta charset=\"utf-8\"><body style=\"font-family:sans-serif;text-align:center;padding:60px;color:#0f172a;\"><h2>授权成功</h2><p style=\"color:#475569;\">请返回 <b>聚邮 HubMail</b> 客户端，您可以关闭此网页标签。</p></body>"
+        "<!doctype html><meta charset=\"utf-8\"><body style=\"font-family:sans-serif;text-align:center;padding:60px;color:#0f172a;\"><h2>授权成功</h2><p style=\"color:#475569;\">请返回 <b>聚邮</b> 客户端，您可以关闭此网页标签。</p></body>"
     } else {
         "<!doctype html><meta charset=\"utf-8\"><body style=\"font-family:sans-serif;text-align:center;padding:60px;color:#be123c;\"><h2>授权未完成</h2><p>请返回客户端查看具体原因后重试。</p></body>"
     };

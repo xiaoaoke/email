@@ -369,7 +369,7 @@ export default function SettingsModal({
               <label className="flex cursor-pointer items-center justify-between">
                 <span className="inline-flex items-center gap-1.5">
                   <Power className="h-3.5 w-3.5 text-slate-500" />
-                  Windows 开机自动启动 聚邮 HubMail
+                  Windows 开机自动启动 聚邮
                 </span>
                 <input
                   type="checkbox"

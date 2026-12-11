@@ -68,6 +68,7 @@ import AddAccountModal from "./components/AddAccountModal";
 import ComposeModal, { type ComposeDraft } from "./components/ComposeModal";
 import MailReader from "./components/MailReader";
 import SettingsModal from "./components/SettingsModal";
+import TitleBar from "./components/TitleBar";
 import { formatDateTime } from "./utils/mailHtml";
 
 type ViewTarget =
@@ -345,6 +346,11 @@ export default function App() {
 
   const detailRequestSeqRef = useRef(0);
   const listRequestSeqRef = useRef(0);
+  const viewRef = useRef<ViewTarget>(view);
+  viewRef.current = view;
+  const searchQueryRef = useRef(searchQuery);
+  searchQueryRef.current = searchQuery;
+  const folderAutoSyncTsRef = useRef<Record<number, number>>({});
 
   const handleChangeAutoLoadRemoteImages = (next: boolean) => {
     setAutoLoadRemoteImages(next);
@@ -724,7 +730,10 @@ export default function App() {
     return () => clearTimeout(timer);
   }, [searchQuery, view, showToast]);
 
-  // 监听 Rust 后台 IMAP IDLE 实时推送事件（新邮件秒级刷新 + 提示音 + 应用内弹窗）
+  const refreshMessagesRef = useRef(refreshMessages);
+  refreshMessagesRef.current = refreshMessages;
+
+  // 常驻监听 Rust 后台新邮件推送事件（整个生命周期只注册一次，避免切换文件夹或搜索时漏掉提醒）
   useEffect(() => {
     if (!isTauriRuntime()) return;
     let unlisten: (() => void) | null = null;
@@ -739,7 +748,9 @@ export default function App() {
       const { newMessages, accountName, accountEmail, latestSubject } =
         event.payload;
       void refreshSidebar();
-      if (!searchQuery.trim()) void refreshMessages(view);
+      if (!searchQueryRef.current.trim()) {
+        void refreshMessagesRef.current(viewRef.current);
+      }
       if (newMessages > 0) {
         playNotifySound();
         const displayAcc = accountName || accountEmail;
@@ -755,7 +766,28 @@ export default function App() {
     return () => {
       unlisten?.();
     };
-  }, [view, searchQuery, refreshSidebar, refreshMessages, playNotifySound, showToast]);
+  }, [refreshSidebar, showToast, playNotifySound]);
+
+  // 切换到“已发送”等非收件箱文件夹时，自动静默同步一次该文件夹（8 秒内不重复拉取）
+  useEffect(() => {
+    if (!isTauriRuntime() || view.scope !== "folder") return;
+    const f = folders.find((item) => item.id === view.folderId);
+    if (!f || f.role === "inbox") return;
+    const now = Date.now();
+    const lastTs = folderAutoSyncTsRef.current[f.id] ?? 0;
+    if (now - lastTs < 8_000) return;
+    folderAutoSyncTsRef.current[f.id] = now;
+    void syncAccount(view.accountId, view.folderId)
+      .then(async (res) => {
+        if (res.newMessages > 0) {
+          await refreshSidebar();
+          if (!searchQueryRef.current.trim()) {
+            await refreshMessagesRef.current(viewRef.current);
+          }
+        }
+      })
+      .catch(() => {});
+  }, [view, folders, refreshSidebar]);
 
   // 收件箱已由 Rust 后台复用长连接（零重复 LOGIN）实时值守；
   // 仅在窗口重新聚焦且距离上次兜底同步超过 5 分钟时轻度补扫一次，彻底避免多账号高频登录触发邮局限流
@@ -847,6 +879,38 @@ export default function App() {
     },
     [refreshSidebar, refreshMessages, view, searchQuery]
   );
+
+  // 点击右下角新邮件弹窗后，恢复主窗口并直接定位打开对应的新邮件
+  useEffect(() => {
+    if (!isTauriRuntime()) return;
+    let unlisten: (() => void) | null = null;
+    void listen<{
+      messageId: number | null;
+      accountId: string | null;
+    }>("open-mail-from-popup", (event) => {
+      const targetMsgId = event.payload?.messageId ?? null;
+      const inboxView: ViewTarget = {
+        scope: "all_inboxes",
+        title: "所有收件箱",
+      };
+      setSearchQuery("");
+      setListFilter("all");
+      setMultiSelectMode(false);
+      setSelectedIds(new Set());
+      setView(inboxView);
+      void refreshSidebar();
+      void refreshMessagesRef.current(inboxView).then(() => {
+        if (targetMsgId) {
+          void loadMessageById(targetMsgId, true);
+        }
+      });
+    }).then((fn) => {
+      unlisten = fn;
+    });
+    return () => {
+      unlisten?.();
+    };
+  }, [refreshSidebar, loadMessageById]);
 
   const handleToggleSeen = async (id: number, nextSeen: boolean) => {
     setMessages((prev) =>
@@ -1363,43 +1427,34 @@ export default function App() {
   }, [detail, foldersByAccount]);
 
   return (
-    <div className="flex h-screen w-screen overflow-hidden bg-slate-50 text-slate-900">
+    <div className="flex h-screen w-screen flex-col overflow-hidden bg-slate-50 text-slate-900">
+      {/* 自定义无边框顶部标题栏 */}
+      <TitleBar />
+
+      {/* 主体三栏工作区 */}
+      <div className="flex min-h-0 flex-1 overflow-hidden">
       {/* 左侧栏 */}
       <aside
         style={{ width: `${sidebarWidth}px` }}
         className="flex shrink-0 flex-col bg-slate-50/80"
       >
-        <div className="flex items-center justify-between border-b border-slate-200/80 bg-white px-4 py-3">
-          <div className="flex items-center gap-2 font-semibold text-slate-900">
-            <img
-              src="/logo.svg"
-              alt="聚邮 HubMail"
-              className="h-6 w-6 rounded-md object-contain"
-            />
-            <span>聚邮</span>
-            <span className="text-[11px] font-medium text-slate-400">
-              HubMail
-            </span>
-          </div>
+        <div className="flex items-center gap-2 p-3">
+          <button
+            type="button"
+            onClick={handleOpenComposeNew}
+            className="flex flex-1 cursor-pointer items-center justify-center gap-2 rounded-lg bg-blue-600 px-3 py-2 text-sm font-medium text-white shadow-xs transition hover:bg-blue-700 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-blue-600"
+          >
+            <PenSquare className="h-4 w-4" />
+            <span>写邮件</span>
+          </button>
           <button
             type="button"
             onClick={() => setAddOpen(true)}
             aria-label="添加邮箱账号"
             title="添加邮箱账号"
-            className="cursor-pointer rounded-md p-1.5 text-slate-600 transition hover:bg-slate-100 hover:text-blue-600 focus-visible:outline-2 focus-visible:outline-blue-600"
+            className="flex h-9 w-9 shrink-0 cursor-pointer items-center justify-center rounded-lg border border-slate-200 bg-white text-slate-600 shadow-xs transition hover:border-blue-300 hover:bg-blue-50 hover:text-blue-600 focus-visible:outline-2 focus-visible:outline-blue-600"
           >
             <Plus className="h-4 w-4" />
-          </button>
-        </div>
-
-        <div className="p-3">
-          <button
-            type="button"
-            onClick={handleOpenComposeNew}
-            className="flex w-full cursor-pointer items-center justify-center gap-2 rounded-lg bg-blue-600 px-3 py-2 text-sm font-medium text-white shadow-xs transition hover:bg-blue-700 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-blue-600"
-          >
-            <PenSquare className="h-4 w-4" />
-            <span>写邮件</span>
           </button>
         </div>
 
@@ -2267,6 +2322,7 @@ export default function App() {
         onMove={(id, fid) => void handleMoveMessage(id, fid)}
         onNotify={showToast}
       />
+      </div>
 
       {/* 跟随鼠标的邮箱拖拽悬浮预览卡片 */}
       {draggingAccountId && dragGhostPos && (() => {
@@ -2394,12 +2450,21 @@ export default function App() {
         onSent={(msg, sentAccountId) => {
           showToast(msg);
           void refreshDrafts();
-          void syncAccount(sentAccountId)
-            .then(async () => {
-              await refreshSidebar();
-              if (!searchQuery.trim()) await refreshMessages(view);
-            })
-            .catch(() => {});
+          const sentFolder = folders.find(
+            (f) => f.accountId === sentAccountId && f.role === "sent"
+          );
+          const syncSentOnce = () =>
+            void syncAccount(sentAccountId, sentFolder?.id)
+              .then(async () => {
+                await refreshSidebar();
+                if (!searchQueryRef.current.trim()) {
+                  await refreshMessagesRef.current(viewRef.current);
+                }
+              })
+              .catch(() => {});
+          // 发信后立即同步一次，并在 3.5 秒后补同步一次（兼容网易等邮局 SMTP 异步归档到“已发送”的 1~3 秒延迟）
+          syncSentOnce();
+          window.setTimeout(syncSentOnce, 3500);
         }}
       />
     </div>
