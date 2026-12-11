@@ -1,6 +1,8 @@
 import { useEffect, useState } from "react";
+import { open as openFileDialog, save as saveFileDialog } from "@tauri-apps/plugin-dialog";
 import {
   Bell,
+  Download,
   FileSignature,
   Globe,
   HardDrive,
@@ -9,20 +11,32 @@ import {
   Loader2,
   Power,
   Save,
+  Shield,
   Trash2,
+  Upload,
   X,
 } from "lucide-react";
 import {
   clearLocalCache,
+  exportConfigBundle,
   getAppPreferences,
   getCacheStats,
   getNetworkOAuthSettings,
+  importConfigBundle,
+  readTextFile,
   saveAppPreferences,
   saveNetworkOAuthSettings,
+  writeTextFile,
   type Account,
   type CacheStats,
+  type ExportedConfigBundle,
   type NetworkOAuthSettings,
 } from "../api/client";
+import {
+  decryptBackupEnvelope,
+  encryptBackupText,
+  isEncryptedBackupEnvelope,
+} from "../utils/backupCrypto";
 
 interface SettingsModalProps {
   open: boolean;
@@ -37,6 +51,7 @@ interface SettingsModalProps {
   onChangeAccountSignatures: (next: Record<string, string>) => void;
   onClose: () => void;
   onSaved: (msg: string) => void;
+  onImported?: () => void;
 }
 
 function formatCacheSize(bytes: number): string {
@@ -59,6 +74,7 @@ export default function SettingsModal({
   onChangeAccountSignatures,
   onClose,
   onSaved,
+  onImported,
 }: SettingsModalProps) {
   const [proxyEnabled, setProxyEnabled] = useState(false);
   const [proxyUrl, setProxyUrl] = useState("http://127.0.0.1:7890");
@@ -75,6 +91,9 @@ export default function SettingsModal({
     useState<Record<string, string>>(accountSignatures);
   const [cacheStats, setCacheStats] = useState<CacheStats | null>(null);
   const [clearingCache, setClearingCache] = useState(false);
+  const [backupPassword, setBackupPassword] = useState("");
+  const [exportingBackup, setExportingBackup] = useState(false);
+  const [importingBackup, setImportingBackup] = useState(false);
   const [saving, setSaving] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
 
@@ -116,6 +135,117 @@ export default function SettingsModal({
   }, [open, saving, onClose]);
 
   if (!open) return null;
+
+  const handleExportConfig = async () => {
+    setErrorMsg(null);
+    const pwd = backupPassword.trim();
+    if (!pwd) {
+      const okPlain = window.confirm(
+        "未填写备份加密密码，将导出包含邮箱授权码/令牌的明文 JSON 文件。\n\n请妥善保管导出文件，切勿发送给他人或上传公网！确定继续导出明文吗？"
+      );
+      if (!okPlain) return;
+    }
+    const today = new Date().toISOString().slice(0, 10).replace(/-/g, "");
+    const defaultName = pwd
+      ? `hubmail-backup-${today}.encrypted.json`
+      : `hubmail-backup-${today}.json`;
+    const dest = await saveFileDialog({
+      defaultPath: defaultName,
+      filters: [{ name: "JSON 备份文件", extensions: ["json"] }],
+    });
+    if (!dest) return;
+
+    setExportingBackup(true);
+    try {
+      const bundle = await exportConfigBundle();
+      const fullPayload = {
+        ...bundle,
+        mailSignature: signatureDraft,
+      };
+      const plainJson = JSON.stringify(fullPayload, null, 2);
+      const output = pwd
+        ? await encryptBackupText(plainJson, pwd)
+        : plainJson;
+      await writeTextFile(dest, output);
+      onSaved(
+        pwd
+          ? `已加密导出 ${bundle.accounts.length} 个账号及全部配置至 ${dest}`
+          : `已导出 ${bundle.accounts.length} 个账号及全部配置至 ${dest}`
+      );
+    } catch (err) {
+      setErrorMsg(`导出配置失败：${String(err)}`);
+    } finally {
+      setExportingBackup(false);
+    }
+  };
+
+  const handleImportConfig = async () => {
+    setErrorMsg(null);
+    const selected = await openFileDialog({
+      multiple: false,
+      filters: [{ name: "JSON 备份文件", extensions: ["json"] }],
+    });
+    if (!selected || Array.isArray(selected)) return;
+
+    setImportingBackup(true);
+    try {
+      const rawText = await readTextFile(selected);
+      const parsedUnknown: unknown = JSON.parse(rawText);
+      let plainJson = rawText;
+
+      if (isEncryptedBackupEnvelope(parsedUnknown)) {
+        const pwd =
+          backupPassword.trim() ||
+          window.prompt("该备份文件已加密，请输入导出时设置的备份密码：")?.trim() ||
+          "";
+        if (!pwd) {
+          setErrorMsg("已取消导入：未输入备份解密密码");
+          return;
+        }
+        plainJson = await decryptBackupEnvelope(parsedUnknown, pwd);
+      }
+
+      const data = JSON.parse(plainJson) as ExportedConfigBundle & {
+        mailSignature?: string;
+      };
+      if (!data || !Array.isArray(data.accounts)) {
+        throw new Error("备份文件格式无效，缺少 accounts 字段");
+      }
+
+      const summary = await importConfigBundle({
+        version: data.version || "0.3.0",
+        exportedAt: data.exportedAt || 0,
+        accounts: data.accounts,
+        proxy: data.proxy ?? { enabled: false, url: "" },
+        oauth: data.oauth ?? {
+          googleClientId: "",
+          googleClientSecret: "",
+          microsoftClientId: "",
+        },
+      });
+      if (typeof data.mailSignature === "string") {
+        setSignatureDraft(data.mailSignature);
+        onChangeMailSignature(data.mailSignature);
+      }
+      if (data.proxy) {
+        setProxyEnabled(data.proxy.enabled);
+        setProxyUrl(data.proxy.url || "http://127.0.0.1:7890");
+      }
+      if (data.oauth) {
+        setMsClientId(data.oauth.microsoftClientId || "");
+        setGoogleClientId(data.oauth.googleClientId || "");
+        setGoogleClientSecret(data.oauth.googleClientSecret || "");
+      }
+      onImported?.();
+      onSaved(
+        `导入完成：新增 ${summary.importedCount} 个账号${summary.skippedCount > 0 ? `，跳过已存在/无效 ${summary.skippedCount} 个` : ""}`
+      );
+    } catch (err) {
+      setErrorMsg(`导入配置失败：${String(err)}`);
+    } finally {
+      setImportingBackup(false);
+    }
+  };
 
   const handleClearCache = async () => {
     if (
@@ -343,6 +473,52 @@ export default function SettingsModal({
               )}
               一键清理缓存
             </button>
+          </section>
+
+          {/* 账号密码与配置导出 / 导入 */}
+          <section className="space-y-2.5 rounded-lg border border-slate-200 bg-slate-50/70 p-3.5">
+            <div className="flex items-center gap-2 text-sm font-semibold text-slate-800">
+              <Shield className="h-4 w-4 text-blue-600" />
+              <span>账号密码与配置备份（导出 / 导入）</span>
+            </div>
+            <p className="text-[11px] leading-relaxed text-slate-500">
+              导出所有已接入邮箱的地址、授权码/OAuth 令牌、IMAP/SMTP 参数、代理与签名配置，方便换机或重装系统一键恢复。
+            </p>
+            <input
+              type="password"
+              value={backupPassword}
+              onChange={(e) => setBackupPassword(e.target.value)}
+              placeholder="备份加密密码（推荐填写，使用 AES-256-GCM 加密；留空则导出明文 JSON）"
+              className="w-full rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-xs text-slate-900 outline-none focus:border-blue-600"
+            />
+            <div className="flex items-center gap-2">
+              <button
+                type="button"
+                onClick={() => void handleExportConfig()}
+                disabled={exportingBackup || importingBackup}
+                className="inline-flex flex-1 cursor-pointer items-center justify-center gap-1.5 rounded-lg border border-blue-200 bg-white px-3 py-1.5 text-xs font-medium text-blue-700 transition hover:bg-blue-50 disabled:opacity-50"
+              >
+                {exportingBackup ? (
+                  <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                ) : (
+                  <Download className="h-3.5 w-3.5" />
+                )}
+                导出账号与配置
+              </button>
+              <button
+                type="button"
+                onClick={() => void handleImportConfig()}
+                disabled={exportingBackup || importingBackup}
+                className="inline-flex flex-1 cursor-pointer items-center justify-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 transition hover:bg-slate-100 disabled:opacity-50"
+              >
+                {importingBackup ? (
+                  <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                ) : (
+                  <Upload className="h-3.5 w-3.5" />
+                )}
+                从备份导入恢复
+              </button>
+            </div>
           </section>
 
           {/* 本地代理配置 */}

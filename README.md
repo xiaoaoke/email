@@ -4,7 +4,7 @@
 
 基于 **Tauri 2.0 + Rust + React + TypeScript + SQLite** 构建，安装包仅 **~6 MB**，零云端服务器中转，所有邮箱凭据与 OAuth 密钥均加密存储于操作系统凭据库，适合日常高频多账号办公与个人隐私收发。
 
-> 最新版本：**[v0.3.0 Releases 下载](https://github.com/xiaoaoke/email/releases/tag/v0.3.0)**（提供 Windows 64 位中文安装向导 `.exe`、`.msi` 与免安装绿色便携版）
+> 最新版本：**[v0.3.1 Releases 下载](https://github.com/xiaoaoke/email/releases/tag/v0.3.1)**（提供 Windows 64 位中文安装向导 `.exe`、`.msi` 与免安装绿色便携版）
 
 ---
 
@@ -13,7 +13,8 @@
 - **多账号一站式聚合与便捷管理**
   - 支持无限接入多个邮箱账号，「所有收件箱」按时间统一聚合展示。
   - 左侧账号列表支持 **折叠/展开**、**双击自定义显示名称**、**按住拖拽自由排序**（本地持久化）。
-  - 支持随时 **编辑账号服务器配置 / 更换授权码**，OAuth2 账号支持 **原地重新授权更新令牌**（保留本地邮件与缓存）。
+  - 支持随时 **编辑账号服务器配置 / 更换授权码**，OAuth2 账号支持 **原地重新授权更新令牌**（保留本地邮件与缓存）；设置页支持 **账号密码与配置加密导出 / 一键导入恢复**（AES-256-GCM 加密或明文 JSON）。
+  - 三栏布局分隔竖线支持 **左右拖动自由调节宽度**（带最小/最大宽度边界保护、双击复位与本地记忆）。
 - **国内外主流邮箱自动发现**
   - **国内邮箱**：QQ / Foxmail、网易 163 / 126 / Yeah（内置 RFC 2971 IMAP `ID` 命令兼容）、腾讯企业邮、阿里企业邮。
   - **海外邮箱**：Google Gmail（支持应用专用密码与 OAuth2）、Microsoft Outlook / Hotmail / Live（OAuth2 PKCE + `XOAUTH2`）、Apple iCloud、Yahoo Mail。
@@ -134,8 +135,8 @@ cd src-tauri; cargo test
 npm run tauri build
 ```
 打包产物位于：
-- NSIS 中文安装向导：`src-tauri/target/release/bundle/nsis/HubMail_0.3.0_x64-setup.exe`
-- MSI 中文安装包：`src-tauri/target/release/bundle/msi/HubMail_0.3.0_x64_zh-CN.msi`
+- NSIS 中文安装向导：`src-tauri/target/release/bundle/nsis/HubMail_0.3.1_x64-setup.exe`
+- MSI 中文安装包：`src-tauri/target/release/bundle/msi/HubMail_0.3.1_x64_zh-CN.msi`
 - 独立绿色可执行文件：`src-tauri/target/release/email-client.exe`
 
 ---

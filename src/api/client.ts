@@ -361,6 +361,44 @@ export const getAppPreferences = () =>
 export const saveAppPreferences = (prefs: AppPreferences) =>
   invoke<void>("save_app_preferences", { prefs });
 
+export interface ExportedAccountItem {
+  email: string;
+  displayName: string;
+  providerId: string;
+  authType: string;
+  imapHost: string;
+  imapPort: number;
+  smtpHost: string;
+  smtpPort: number;
+  useSsl: boolean;
+  credential: string;
+}
+
+export interface ExportedConfigBundle {
+  version: string;
+  exportedAt: number;
+  accounts: ExportedAccountItem[];
+  proxy: NetworkOAuthSettings["proxy"];
+  oauth: NetworkOAuthSettings["oauth"];
+}
+
+export interface ImportConfigSummary {
+  importedCount: number;
+  skippedCount: number;
+}
+
+export const exportConfigBundle = () =>
+  invoke<ExportedConfigBundle>("export_config_bundle");
+
+export const importConfigBundle = (bundle: ExportedConfigBundle) =>
+  invoke<ImportConfigSummary>("import_config_bundle", { bundle });
+
+export const writeTextFile = (path: string, content: string) =>
+  invoke<void>("write_text_file", { path, content });
+
+export const readTextFile = (path: string) =>
+  invoke<string>("read_text_file", { path });
+
 export const openAttachment = (attachmentId: number) =>
   invoke<void>("open_attachment", { attachmentId });
 

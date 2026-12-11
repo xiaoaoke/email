@@ -1824,3 +1824,175 @@ pub fn save_app_preferences(
         .map_err(|e| format!("保存提醒设置失败: {e}"))?;
     Ok(())
 }
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ExportedAccountItem {
+    pub email: String,
+    pub display_name: String,
+    pub provider_id: String,
+    pub auth_type: String,
+    pub imap_host: String,
+    pub imap_port: u16,
+    pub smtp_host: String,
+    pub smtp_port: u16,
+    pub use_ssl: bool,
+    pub credential: String,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ExportedConfigBundle {
+    pub version: String,
+    pub exported_at: i64,
+    pub accounts: Vec<ExportedAccountItem>,
+    pub proxy: proxy::ProxyConfig,
+    pub oauth: oauth::OAuthClientSettings,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ImportConfigSummary {
+    pub imported_count: usize,
+    pub skipped_count: usize,
+}
+
+#[tauri::command]
+pub fn export_config_bundle(state: State<'_, AppState>) -> Result<ExportedConfigBundle, String> {
+    let accounts = state
+        .db
+        .list_accounts()
+        .map_err(|e| format!("读取账号列表失败: {e}"))?;
+    let mut exported = Vec::with_capacity(accounts.len());
+    for acc in accounts {
+        let credential = keyring::get_password(&acc.id).unwrap_or_default();
+        exported.push(ExportedAccountItem {
+            email: acc.email,
+            display_name: acc.display_name,
+            provider_id: acc.provider_id,
+            auth_type: acc.auth_type,
+            imap_host: acc.imap_host,
+            imap_port: acc.imap_port,
+            smtp_host: acc.smtp_host,
+            smtp_port: acc.smtp_port,
+            use_ssl: acc.use_ssl,
+            credential,
+        });
+    }
+    let now_ts = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0);
+    Ok(ExportedConfigBundle {
+        version: env!("CARGO_PKG_VERSION").to_string(),
+        exported_at: now_ts,
+        accounts: exported,
+        proxy: proxy::load_proxy_config(&state.db),
+        oauth: oauth::load_oauth_settings(&state.db),
+    })
+}
+
+#[tauri::command]
+pub async fn import_config_bundle(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    bundle: ExportedConfigBundle,
+) -> Result<ImportConfigSummary, String> {
+    proxy::save_proxy_config(&state.db, &bundle.proxy)
+        .map_err(|e| format!("恢复代理配置失败: {e:#}"))?;
+    oauth::save_oauth_settings(&state.db, &bundle.oauth)
+        .map_err(|e| format!("恢复 OAuth 配置失败: {e:#}"))?;
+
+    let existing_emails: std::collections::HashSet<String> = state
+        .db
+        .list_accounts()
+        .map_err(|e| format!("读取现有账号失败: {e}"))?
+        .into_iter()
+        .map(|a| a.email.to_ascii_lowercase())
+        .collect();
+
+    let now_ts = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0);
+
+    let mut imported_count = 0usize;
+    let mut skipped_count = 0usize;
+
+    for item in bundle.accounts {
+        let email = item.email.trim().to_string();
+        if email.is_empty() || item.imap_host.trim().is_empty() || item.smtp_host.trim().is_empty() {
+            skipped_count += 1;
+            continue;
+        }
+        if existing_emails.contains(&email.to_ascii_lowercase()) {
+            skipped_count += 1;
+            continue;
+        }
+        let account_id = Uuid::new_v4().to_string();
+        let display_name = if item.display_name.trim().is_empty() {
+            email.clone()
+        } else {
+            item.display_name.trim().to_string()
+        };
+        let account = Account {
+            id: account_id.clone(),
+            email,
+            display_name,
+            provider_id: if item.provider_id.trim().is_empty() {
+                "custom".to_string()
+            } else {
+                item.provider_id
+            },
+            auth_type: if item.auth_type == "oauth2" {
+                "oauth2".to_string()
+            } else {
+                "password".to_string()
+            },
+            imap_host: item.imap_host.trim().to_string(),
+            imap_port: item.imap_port,
+            smtp_host: item.smtp_host.trim().to_string(),
+            smtp_port: item.smtp_port,
+            use_ssl: item.use_ssl,
+            sort_order: 0,
+            created_at: now_ts,
+        };
+        if !item.credential.is_empty() {
+            keyring::save_password(&account_id, &item.credential)
+                .map_err(|e| format!("写入账号 {} 凭据失败: {e:#}", account.email))?;
+        }
+        if let Err(e) = state.db.insert_account(&account) {
+            let _ = keyring::delete_password(&account_id);
+            return Err(format!("导入账号 {} 失败: {e}", account.email));
+        }
+        state
+            .idle_manager
+            .start_for_account(app.clone(), account_id);
+        imported_count += 1;
+    }
+
+    Ok(ImportConfigSummary {
+        imported_count,
+        skipped_count,
+    })
+}
+
+#[tauri::command]
+pub async fn write_text_file(path: String, content: String) -> Result<(), String> {
+    tokio::fs::write(&path, content.as_bytes())
+        .await
+        .map_err(|e| format!("写入文件失败: {e}"))
+}
+
+#[tauri::command]
+pub async fn read_text_file(path: String) -> Result<String, String> {
+    let meta = tokio::fs::metadata(&path)
+        .await
+        .map_err(|e| format!("读取文件信息失败: {e}"))?;
+    if meta.len() > 10 * 1024 * 1024 {
+        return Err("备份文件过大（超过 10 MB），请确认选择了正确的配置文件".to_string());
+    }
+    tokio::fs::read_to_string(&path)
+        .await
+        .map_err(|e| format!("读取文件内容失败: {e}"))
+}

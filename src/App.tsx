@@ -122,6 +122,14 @@ function renderFolderIcon(role: string) {
   }
 }
 
+const SIDEBAR_DEFAULT_WIDTH = 240;
+const SIDEBAR_MIN_WIDTH = 180;
+const SIDEBAR_MAX_WIDTH = 380;
+const LIST_DEFAULT_WIDTH = 352;
+const LIST_MIN_WIDTH = 260;
+const LIST_MAX_WIDTH = 520;
+const READER_MIN_WIDTH = 360;
+
 export default function App() {
   const [accounts, setAccounts] = useState<Account[]>([]);
   const [folders, setFolders] = useState<Folder[]>([]);
@@ -230,6 +238,111 @@ export default function App() {
     y: number;
     msg: MessageSummary;
   } | null>(null);
+  const [sidebarWidth, setSidebarWidth] = useState<number>(() => {
+    try {
+      const raw = localStorage.getItem("hubmail_layout_widths");
+      if (raw) {
+        const parsed = JSON.parse(raw) as { sidebar?: number };
+        if (typeof parsed.sidebar === "number") {
+          return Math.min(
+            Math.max(parsed.sidebar, SIDEBAR_MIN_WIDTH),
+            SIDEBAR_MAX_WIDTH
+          );
+        }
+      }
+    } catch {
+      // 忽略存储异常
+    }
+    return SIDEBAR_DEFAULT_WIDTH;
+  });
+  const [listWidth, setListWidth] = useState<number>(() => {
+    try {
+      const raw = localStorage.getItem("hubmail_layout_widths");
+      if (raw) {
+        const parsed = JSON.parse(raw) as { list?: number };
+        if (typeof parsed.list === "number") {
+          return Math.min(
+            Math.max(parsed.list, LIST_MIN_WIDTH),
+            LIST_MAX_WIDTH
+          );
+        }
+      }
+    } catch {
+      // 忽略存储异常
+    }
+    return LIST_DEFAULT_WIDTH;
+  });
+  const [resizingPane, setResizingPane] = useState<"sidebar" | "list" | null>(
+    null
+  );
+  const sidebarWidthRef = useRef(sidebarWidth);
+  sidebarWidthRef.current = sidebarWidth;
+  const listWidthRef = useRef(listWidth);
+  listWidthRef.current = listWidth;
+
+  const persistLayoutWidths = (nextSidebar: number, nextList: number) => {
+    try {
+      localStorage.setItem(
+        "hubmail_layout_widths",
+        JSON.stringify({ sidebar: nextSidebar, list: nextList })
+      );
+    } catch {
+      // 忽略存储异常
+    }
+  };
+
+  const handleStartResize = (
+    pane: "sidebar" | "list",
+    e: React.PointerEvent
+  ) => {
+    if (e.button !== 0) return;
+    e.preventDefault();
+    const startX = e.clientX;
+    const initialSidebar = sidebarWidthRef.current;
+    const initialList = listWidthRef.current;
+    setResizingPane(pane);
+    document.body.style.cursor = "col-resize";
+    document.body.style.userSelect = "none";
+
+    const onMove = (moveEvent: PointerEvent) => {
+      const delta = moveEvent.clientX - startX;
+      const winW = window.innerWidth;
+      if (pane === "sidebar") {
+        const dynamicMax = Math.max(
+          SIDEBAR_MIN_WIDTH,
+          Math.min(SIDEBAR_MAX_WIDTH, winW - listWidthRef.current - READER_MIN_WIDTH)
+        );
+        const clamped = Math.round(
+          Math.min(Math.max(initialSidebar + delta, SIDEBAR_MIN_WIDTH), dynamicMax)
+        );
+        setSidebarWidth(clamped);
+      } else {
+        const dynamicMax = Math.max(
+          LIST_MIN_WIDTH,
+          Math.min(LIST_MAX_WIDTH, winW - sidebarWidthRef.current - READER_MIN_WIDTH)
+        );
+        const clamped = Math.round(
+          Math.min(Math.max(initialList + delta, LIST_MIN_WIDTH), dynamicMax)
+        );
+        setListWidth(clamped);
+      }
+    };
+
+    const onEnd = () => {
+      window.removeEventListener("pointermove", onMove);
+      window.removeEventListener("pointerup", onEnd);
+      window.removeEventListener("pointercancel", onEnd);
+      document.body.style.cursor = "";
+      document.body.style.userSelect = "";
+      setResizingPane(null);
+      persistLayoutWidths(sidebarWidthRef.current, listWidthRef.current);
+    };
+
+    window.addEventListener("pointermove", onMove);
+    window.addEventListener("pointerup", onEnd);
+    window.addEventListener("pointercancel", onEnd);
+  };
+
   const detailRequestSeqRef = useRef(0);
   const listRequestSeqRef = useRef(0);
 
@@ -1257,7 +1370,10 @@ export default function App() {
   return (
     <div className="flex h-screen w-screen overflow-hidden bg-slate-50 text-slate-900">
       {/* 左侧栏 */}
-      <aside className="flex w-60 shrink-0 flex-col border-r border-slate-200 bg-slate-50/80">
+      <aside
+        style={{ width: `${sidebarWidth}px` }}
+        className="flex shrink-0 flex-col bg-slate-50/80"
+      >
         <div className="flex items-center justify-between border-b border-slate-200/80 bg-white px-4 py-3">
           <div className="flex items-center gap-2 font-semibold text-slate-900">
             <img
@@ -1580,8 +1696,33 @@ export default function App() {
         </div>
       </aside>
 
+      {/* 左侧栏与邮件列表之间的可拖动分隔竖线 */}
+      <div
+        role="separator"
+        aria-orientation="vertical"
+        aria-label="拖动调整左侧栏宽度（双击恢复默认）"
+        title="左右拖动调整宽度，双击恢复默认"
+        onPointerDown={(e) => handleStartResize("sidebar", e)}
+        onDoubleClick={() => {
+          setSidebarWidth(SIDEBAR_DEFAULT_WIDTH);
+          persistLayoutWidths(SIDEBAR_DEFAULT_WIDTH, listWidthRef.current);
+        }}
+        className="group relative z-10 -mx-0.5 flex w-1.5 shrink-0 cursor-col-resize items-stretch justify-center select-none"
+      >
+        <div
+          className={`transition-colors ${
+            resizingPane === "sidebar"
+              ? "w-0.5 bg-blue-500"
+              : "w-px bg-slate-200 group-hover:w-0.5 group-hover:bg-blue-400"
+          }`}
+        />
+      </div>
+
       {/* 中间栏：搜索栏 + 邮件列表 / 附件中心 */}
-      <section className="flex w-88 shrink-0 flex-col border-r border-slate-200 bg-white">
+      <section
+        style={{ width: `${listWidth}px` }}
+        className="flex shrink-0 flex-col bg-white"
+      >
         <div className="space-y-2 border-b border-slate-200/80 px-3.5 py-3">
           <div className="flex items-center justify-between gap-2">
             <h2 className="truncate text-sm font-semibold text-slate-900">
@@ -2086,6 +2227,33 @@ export default function App() {
         )}
       </section>
 
+      {/* 邮件列表与阅读区之间的可拖动分隔竖线 */}
+      <div
+        role="separator"
+        aria-orientation="vertical"
+        aria-label="拖动调整邮件列表宽度（双击恢复默认）"
+        title="左右拖动调整宽度，双击恢复默认"
+        onPointerDown={(e) => handleStartResize("list", e)}
+        onDoubleClick={() => {
+          setListWidth(LIST_DEFAULT_WIDTH);
+          persistLayoutWidths(sidebarWidthRef.current, LIST_DEFAULT_WIDTH);
+        }}
+        className="group relative z-10 -mx-0.5 flex w-1.5 shrink-0 cursor-col-resize items-stretch justify-center select-none"
+      >
+        <div
+          className={`transition-colors ${
+            resizingPane === "list"
+              ? "w-0.5 bg-blue-500"
+              : "w-px bg-slate-200 group-hover:w-0.5 group-hover:bg-blue-400"
+          }`}
+        />
+      </div>
+
+      {/* 拖动分隔线时覆在全屏（含阅读区 iframe）之上的透明事件捕获层 */}
+      {resizingPane && (
+        <div className="fixed inset-0 z-40 cursor-col-resize" />
+      )}
+
       {/* 右侧安全阅读器 */}
       <MailReader
         detail={detail}
@@ -2206,6 +2374,16 @@ export default function App() {
         onChangeAccountSignatures={handleChangeAccountSignatures}
         onClose={() => setSettingsOpen(false)}
         onSaved={(msg) => showToast(msg)}
+        onImported={() => {
+          void refreshSidebar().then(() => {
+            void syncAccount()
+              .then(async () => {
+                await refreshSidebar();
+                if (!searchQuery.trim()) await refreshMessages(view);
+              })
+              .catch(() => {});
+          });
+        }}
       />
 
       {/* 写信 / 回复 / 转发弹窗 */}
