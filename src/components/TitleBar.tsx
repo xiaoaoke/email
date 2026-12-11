@@ -46,7 +46,7 @@ export default function TitleBar() {
         className="flex h-full min-w-0 flex-1 items-center gap-2 pl-3.5"
       >
         <img
-          src="/juyou-logo.svg"
+          src="/mail-logo.svg"
           alt="聚邮"
           data-tauri-drag-region
           className="pointer-events-none h-5 w-5 object-contain"
