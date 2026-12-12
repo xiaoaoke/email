@@ -105,6 +105,11 @@ pub fn validate_proxy_config(cfg: &ProxyConfig) -> Result<()> {
             "不支持的代理协议: {scheme}（仅支持 http://、https://、socks5:// 或 socks5h://）"
         ));
     }
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err(anyhow!(
+            "出于安全考虑，不允许在代理地址中填写用户名或密码（仅支持无认证本地代理，如 http://127.0.0.1:7890）"
+        ));
+    }
     if parsed.host_str().is_none() {
         return Err(anyhow!("代理地址缺少主机名: {raw}"));
     }
@@ -322,5 +327,12 @@ mod tests {
             url: "socks5://127.0.0.1:7891".to_string(),
         })
         .is_ok());
+
+        // 拒绝带用户名/密码的代理 URL，防止明文凭据落库与导出
+        assert!(validate_proxy_config(&ProxyConfig {
+            enabled: true,
+            url: "http://user:secret@127.0.0.1:7890".to_string(),
+        })
+        .is_err());
     }
 }

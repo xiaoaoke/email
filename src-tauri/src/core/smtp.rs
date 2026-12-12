@@ -88,14 +88,23 @@ pub async fn send_email(
     }
 
     if let Some(ref reply_to) = mail.in_reply_to {
-        if !reply_to.trim().is_empty() {
-            builder = builder.in_reply_to(reply_to.trim().to_string());
+        if let Some(normalized) = normalize_message_id_token(reply_to) {
+            builder = builder.in_reply_to(normalized);
         }
     }
 
     if let Some(ref refs) = mail.references {
-        if !refs.trim().is_empty() {
-            builder = builder.references(refs.trim().to_string());
+        let mut seen = std::collections::HashSet::new();
+        let mut tokens = Vec::new();
+        for part in refs.split_whitespace() {
+            if let Some(norm) = normalize_message_id_token(part) {
+                if seen.insert(norm.clone()) {
+                    tokens.push(norm);
+                }
+            }
+        }
+        if !tokens.is_empty() {
+            builder = builder.references(tokens.join(" "));
         }
     }
 
@@ -188,6 +197,14 @@ pub async fn send_email(
         .context("SMTP 发送邮件失败，请检查 SMTP 服务器、端口与授权码")?;
 
     Ok(())
+}
+
+fn normalize_message_id_token(raw: &str) -> Option<String> {
+    let inner = raw.trim().trim_start_matches('<').trim_end_matches('>').trim();
+    if inner.is_empty() || inner.contains(char::is_whitespace) {
+        return None;
+    }
+    Some(format!("<{inner}>"))
 }
 
 fn plain_to_basic_html(plain: &str) -> String {

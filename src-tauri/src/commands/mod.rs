@@ -7,10 +7,23 @@ use crate::AppState;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::path::PathBuf;
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 use tauri::{AppHandle, Emitter, Manager, State};
 use tauri_plugin_opener::OpenerExt;
 use uuid::Uuid;
+
+static MESSAGE_DETAIL_LOCKS: OnceLock<Mutex<HashMap<i64, Arc<tokio::sync::Mutex<()>>>>> =
+    OnceLock::new();
+
+fn message_detail_lock(message_id: i64) -> Arc<tokio::sync::Mutex<()>> {
+    let map = MESSAGE_DETAIL_LOCKS.get_or_init(|| Mutex::new(HashMap::new()));
+    let mut guard = map.lock().unwrap_or_else(|e| e.into_inner());
+    guard
+        .entry(message_id)
+        .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
+        .clone()
+}
 
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -882,6 +895,10 @@ pub async fn get_message_detail(
     state: State<'_, AppState>,
     message_id: i64,
 ) -> Result<MessageDetail, String> {
+    // 按 message_id 串行化首次正文下载与附件表写入，防止并发打开导致先返回的 attachment.id 被覆盖失效
+    let detail_lock = message_detail_lock(message_id);
+    let _detail_guard = detail_lock.lock().await;
+
     let (
         account_id,
         folder_id,
@@ -995,6 +1012,10 @@ pub async fn get_message_detail(
         .db
         .list_attachments(message_id)
         .map_err(|e| format!("查询附件列表失败: {e}"))?;
+    let references = state
+        .db
+        .get_message_references(message_id)
+        .unwrap_or_default();
 
     let to: Vec<String> = serde_json::from_str(&to_json).unwrap_or_default();
     let cc: Vec<String> = serde_json::from_str(&cc_json).unwrap_or_default();
@@ -1005,6 +1026,7 @@ pub async fn get_message_detail(
         folder_id,
         uid,
         message_id: rfc_message_id,
+        references,
         subject,
         from_name,
         from_addr,
@@ -1248,6 +1270,7 @@ pub async fn move_message(
     let credential = oauth::resolve_credential(&state.db, &account, &proxy_cfg)
         .await
         .map_err(|e| format!("{e:#}"))?;
+    let rfc_message_id = meta.3;
     imap::move_remote_message(
         &account,
         &credential,
@@ -1256,6 +1279,7 @@ pub async fn move_message(
         from_folder.uid_validity,
         &to_folder.remote_name,
         uid,
+        rfc_message_id.as_deref(),
     )
     .await
     .map_err(|e| format!("移动邮件失败: {e:#}"))?;
@@ -1633,6 +1657,11 @@ pub async fn batch_move_messages(
             .map_err(|e| format!("{e:#}"))?;
         let uids: Vec<u32> = items.iter().map(|(_, u)| *u).collect();
 
+        let group_ids: Vec<i64> = items.iter().map(|(mid, _)| *mid).collect();
+        let rfc_ids = state
+            .db
+            .get_messages_rfc_ids(&group_ids)
+            .unwrap_or_default();
         if let Err(e) = imap::move_remote_messages_batch(
             &account,
             &cred,
@@ -1641,6 +1670,7 @@ pub async fn batch_move_messages(
             from_folder.uid_validity,
             &to_folder.remote_name,
             &uids,
+            Some(&rfc_ids),
         )
         .await
         {
@@ -1855,6 +1885,25 @@ pub fn get_cache_stats(state: State<'_, AppState>) -> Result<CacheStats, String>
 }
 
 fn remove_dir_contents_best_effort(dir: &std::path::Path) {
+    remove_dir_contents_preserving(dir, &std::collections::HashSet::new());
+}
+
+fn normalize_path_key(path: &std::path::Path) -> String {
+    let canonical = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    #[cfg(target_os = "windows")]
+    {
+        canonical.to_string_lossy().to_ascii_lowercase()
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        canonical.to_string_lossy().into_owned()
+    }
+}
+
+fn remove_dir_contents_preserving(
+    dir: &std::path::Path,
+    protected_files: &std::collections::HashSet<String>,
+) {
     if is_symlink_or_reparse_point(dir) {
         return;
     }
@@ -1874,9 +1923,12 @@ fn remove_dir_contents_best_effort(dir: &std::path::Path) {
             continue;
         };
         if ft.is_dir() {
-            remove_dir_contents_best_effort(&p);
+            remove_dir_contents_preserving(&p, protected_files);
             let _ = std::fs::remove_dir(&p);
         } else {
+            if !protected_files.is_empty() && protected_files.contains(&normalize_path_key(&p)) {
+                continue;
+            }
             let _ = std::fs::remove_file(&p);
         }
     }
@@ -1885,11 +1937,22 @@ fn remove_dir_contents_best_effort(dir: &std::path::Path) {
 #[tauri::command]
 pub async fn clear_local_cache(state: State<'_, AppState>) -> Result<CacheStats, String> {
     let before = dir_stats_recursive(&state.cache_dir);
+    // 收集本地草稿正在引用的附件文件，清理缓存时予以保留，避免已保存转发草稿丢失原附件
+    let protected_files: std::collections::HashSet<String> = state
+        .db
+        .list_drafts()
+        .unwrap_or_default()
+        .into_iter()
+        .flat_map(|d| d.attachments.into_iter())
+        .map(|p| normalize_path_key(std::path::Path::new(&p)))
+        .collect();
     if state.cache_dir.exists() {
         let cache_dir = state.cache_dir.clone();
-        tokio::task::spawn_blocking(move || remove_dir_contents_best_effort(&cache_dir))
-            .await
-            .map_err(|e| format!("清理缓存目录异常: {e}"))?;
+        tokio::task::spawn_blocking(move || {
+            remove_dir_contents_preserving(&cache_dir, &protected_files)
+        })
+        .await
+        .map_err(|e| format!("清理缓存目录异常: {e}"))?;
     }
     let after = dir_stats_recursive(&state.cache_dir);
     state
@@ -2302,6 +2365,25 @@ mod tests {
         assert!(outside_file.exists());
         assert_eq!(std::fs::read(&outside_file).unwrap(), b"important");
 
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn clear_cache_preserves_draft_referenced_attachments() {
+        let root = std::env::temp_dir().join(format!("juyou_cache_draft_{}", Uuid::new_v4()));
+        let att_dir = root.join("acc1").join("1").join("10").join("1_attachments");
+        std::fs::create_dir_all(&att_dir).unwrap();
+        let keep_file = att_dir.join("1_report.pdf");
+        let drop_file = att_dir.join("2_unused.pdf");
+        std::fs::write(&keep_file, b"draft-att").unwrap();
+        std::fs::write(&drop_file, b"old-cache").unwrap();
+
+        let mut protected = std::collections::HashSet::new();
+        protected.insert(normalize_path_key(&keep_file));
+        remove_dir_contents_preserving(&root, &protected);
+
+        assert!(keep_file.exists());
+        assert!(!drop_file.exists());
         let _ = std::fs::remove_dir_all(&root);
     }
 }

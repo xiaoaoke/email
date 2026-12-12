@@ -44,6 +44,7 @@ fn mark_move_copied(
     }
 }
 
+#[cfg(test)]
 fn is_move_copied(
     account_id: &str,
     from_folder: &str,
@@ -574,6 +575,30 @@ pub async fn update_remote_flag(
     Ok(())
 }
 
+/// 只读检查目标文件夹当前是否仍存在指定 Message-ID 的邮件（用于回退 COPY 重试时防丢信且防重复副本）
+async fn target_folder_has_message_id(
+    session: &mut ImapSession,
+    to_folder: &str,
+    rfc_message_id: &str,
+) -> bool {
+    let trimmed = rfc_message_id
+        .trim()
+        .trim_start_matches('<')
+        .trim_end_matches('>')
+        .trim();
+    if trimmed.is_empty() || trimmed.contains(['"', '\\', '\r', '\n']) {
+        return false;
+    }
+    if session.examine(to_folder).await.is_err() {
+        return false;
+    }
+    let query = format!("HEADER Message-ID \"{trimmed}\"");
+    match session.uid_search(&query).await {
+        Ok(uids) => !uids.is_empty(),
+        Err(_) => false,
+    }
+}
+
 pub async fn move_remote_message(
     account: &Account,
     credential: &str,
@@ -582,6 +607,7 @@ pub async fn move_remote_message(
     expected_uid_validity: u32,
     to_folder: &str,
     uid: u32,
+    rfc_message_id: Option<&str>,
 ) -> Result<()> {
     if from_folder == to_folder {
         return Ok(());
@@ -598,17 +624,8 @@ pub async fn move_remote_message(
     select_and_verify_uid_validity(&mut session, from_folder, expected_uid_validity).await?;
 
     let uid_str = uid.to_string();
-    let already_copied = is_move_copied(
-        &account.id,
-        from_folder,
-        expected_uid_validity,
-        uid,
-        to_folder,
-    );
-    if already_copied {
-        // 前次移动已完成 UID COPY 但源邮件清理失败，本次重试跳过复制直接清除源邮件，避免目标目录出现重复副本
-        uid_store_checked(&mut session, &uid_str, "+FLAGS.SILENT (\\Deleted)").await?;
-        uid_expunge_checked(&mut session, &uid_str).await?;
+    // 1. 优先尝试 RFC 6851 原子 UID MOVE（支持时一步到位，零副本零丢信）
+    if session.uid_mv(&uid_str, to_folder).await.is_ok() {
         clear_move_copied(
             &account.id,
             from_folder,
@@ -616,8 +633,21 @@ pub async fn move_remote_message(
             &[uid],
             to_folder,
         );
-    } else if session.uid_mv(&uid_str, to_folder).await.is_err() {
-        // 服务器不支持 MOVE 扩展时，回退 UID COPY + 标记删除 + 限定单 UID 的 UID EXPUNGE
+        let _ = session.logout().await;
+        return Ok(());
+    }
+
+    // 2. 不支持 UID MOVE 时回退 COPY + 删源：若服务端已存在相同 Message-ID 的副本，跳过重复 COPY；
+    //    若目标副本已被其他客户端删除（查不到），绝不盲目删源，必须重新 COPY 保底绝不丢信！
+    let verified_target_copy = if let Some(mid) = rfc_message_id.filter(|s| !s.trim().is_empty()) {
+        let exists = target_folder_has_message_id(&mut session, to_folder, mid).await;
+        select_and_verify_uid_validity(&mut session, from_folder, expected_uid_validity).await?;
+        exists
+    } else {
+        false
+    };
+
+    if !verified_target_copy {
         session
             .uid_copy(&uid_str, to_folder)
             .await
@@ -629,16 +659,17 @@ pub async fn move_remote_message(
             &[uid],
             to_folder,
         );
-        uid_store_checked(&mut session, &uid_str, "+FLAGS.SILENT (\\Deleted)").await?;
-        uid_expunge_checked(&mut session, &uid_str).await?;
-        clear_move_copied(
-            &account.id,
-            from_folder,
-            expected_uid_validity,
-            &[uid],
-            to_folder,
-        );
     }
+
+    uid_store_checked(&mut session, &uid_str, "+FLAGS.SILENT (\\Deleted)").await?;
+    uid_expunge_checked(&mut session, &uid_str).await?;
+    clear_move_copied(
+        &account.id,
+        from_folder,
+        expected_uid_validity,
+        &[uid],
+        to_folder,
+    );
 
     let _ = session.logout().await;
     Ok(())
@@ -664,6 +695,7 @@ pub async fn delete_remote_message(
                 expected_uid_validity,
                 trash,
                 uid,
+                None,
             )
             .await;
         }
@@ -743,6 +775,7 @@ pub async fn move_remote_messages_batch(
     expected_uid_validity: u32,
     to_folder: &str,
     uids: &[u32],
+    rfc_message_ids: Option<&HashMap<u32, String>>,
 ) -> Result<()> {
     if uids.is_empty() || from_folder == to_folder {
         return Ok(());
@@ -759,29 +792,47 @@ pub async fn move_remote_messages_batch(
     select_and_verify_uid_validity(&mut session, from_folder, expected_uid_validity).await?;
 
     for chunk in uids.chunks(100) {
-        let (copied_uids, uncopied_uids): (Vec<u32>, Vec<u32>) = chunk.iter().copied().partition(
-            |&uid| {
-                is_move_copied(
-                    &account.id,
-                    from_folder,
-                    expected_uid_validity,
-                    uid,
-                    to_folder,
-                )
-            },
-        );
         let uid_set = chunk
             .iter()
             .map(|u| u.to_string())
             .collect::<Vec<_>>()
             .join(",");
 
-        if copied_uids.is_empty() && session.uid_mv(&uid_set, to_folder).await.is_ok() {
+        if session.uid_mv(&uid_set, to_folder).await.is_ok() {
+            clear_move_copied(
+                &account.id,
+                from_folder,
+                expected_uid_validity,
+                chunk,
+                to_folder,
+            );
             continue;
         }
 
-        if !uncopied_uids.is_empty() {
-            let copy_set = uncopied_uids
+        // 不支持 UID MOVE 时，对每封有 Message-ID 的邮件核实目标文件夹是否仍存活副本，确保不丢信且不重复复制
+        let mut need_copy = Vec::new();
+        let mut switched_folder = false;
+        for &uid in chunk {
+            let exists_in_target = if let Some(mid) = rfc_message_ids
+                .and_then(|m| m.get(&uid))
+                .filter(|s| !s.trim().is_empty())
+            {
+                switched_folder = true;
+                target_folder_has_message_id(&mut session, to_folder, mid).await
+            } else {
+                false
+            };
+            if !exists_in_target {
+                need_copy.push(uid);
+            }
+        }
+        if switched_folder {
+            select_and_verify_uid_validity(&mut session, from_folder, expected_uid_validity)
+                .await?;
+        }
+
+        if !need_copy.is_empty() {
+            let copy_set = need_copy
                 .iter()
                 .map(|u| u.to_string())
                 .collect::<Vec<_>>()
@@ -794,7 +845,7 @@ pub async fn move_remote_messages_batch(
                 &account.id,
                 from_folder,
                 expected_uid_validity,
-                &uncopied_uids,
+                &need_copy,
                 to_folder,
             );
         }
@@ -837,6 +888,7 @@ pub async fn delete_remote_messages_batch(
                 expected_uid_validity,
                 trash,
                 uids,
+                None,
             )
             .await;
         }

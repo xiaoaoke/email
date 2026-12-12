@@ -95,6 +95,7 @@ export interface MessageDetail {
   folderId: number;
   uid: number;
   messageId: string | null;
+  references?: string[];
   subject: string;
   fromName: string;
   fromAddr: string;

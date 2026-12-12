@@ -261,6 +261,9 @@ export default function ComposeModal({
   accountsRef.current = accounts;
   const savedSnapshotRef = useRef("");
   const sessionSeqRef = useRef(0);
+  const sentSessionRef = useRef<number | null>(null);
+  const accountIdRef = useRef(accountId);
+  accountIdRef.current = accountId;
   const toRef = useRef(to);
   toRef.current = to;
   const ccRef = useRef(cc);
@@ -277,20 +280,27 @@ export default function ComposeModal({
     return perAccSig || mailSignature.trim();
   };
 
+  const renderSignatureInnerHtml = (sig: string): string =>
+    `<br />--<br />${escapeHtml(sig).replace(/\r?\n/g, "<br />")}`;
+
   const buildSnapshot = (
+    curAccountId: string,
     curTo: string,
     curCc: string,
     curBcc: string,
     curSubject: string,
     curPlain: string,
+    curHtml: string,
     curAtts: string[]
   ) =>
     JSON.stringify([
+      curAccountId,
       curTo.trim(),
       curCc.trim(),
       curBcc.trim(),
       curSubject.trim(),
       curPlain.trim(),
+      curHtml.trim(),
       curAtts,
     ]);
 
@@ -310,9 +320,26 @@ export default function ComposeModal({
       return;
     }
     const curPlain = editorRef.current?.innerText ?? "";
-    const curSnap = buildSnapshot(to, cc, bcc, subject, curPlain, attachments);
+    const curHtml = editorRef.current?.innerHTML ?? "";
+    const curSnap = buildSnapshot(
+      accountId,
+      to,
+      cc,
+      bcc,
+      subject,
+      curPlain,
+      curHtml,
+      attachments
+    );
     const hasContent =
-      Boolean(to.trim() || cc.trim() || bcc.trim() || subject.trim() || curPlain.trim() || attachments.length > 0);
+      Boolean(
+        to.trim() ||
+          cc.trim() ||
+          bcc.trim() ||
+          subject.trim() ||
+          curPlain.trim() ||
+          attachments.length > 0
+      ) || curSnap !== savedSnapshotRef.current;
     if (hasContent && curSnap !== savedSnapshotRef.current) {
       if (
         !window.confirm(
@@ -333,36 +360,55 @@ export default function ComposeModal({
     setAccountId(nextAccountId);
     if (prevSig === nextSig || !editorRef.current) return;
 
-    const curText = editorRef.current.innerText ?? "";
-    const normalized = curText.replace(/\r\n/g, "\n");
-    if (prevSig) {
-      const markerWithBlank = `\n\n--\n${prevSig}`;
-      const markerCompact = `--\n${prevSig}`;
-      const trimmedEnd = normalized.trimEnd();
-      if (trimmedEnd.endsWith(markerWithBlank)) {
-        const bodyPart = trimmedEnd.slice(0, trimmedEnd.length - markerWithBlank.length);
-        editorRef.current.innerText = nextSig
-          ? `${bodyPart}\n\n--\n${nextSig}`
-          : bodyPart;
-        return;
+    const el = editorRef.current;
+    // 优先直接操作带标记的签名容器节点，完全保留正文中的加粗、颜色、图片、表格等富文本格式
+    const sigEl = el.querySelector<HTMLElement>("[data-juyou-signature='true']");
+    if (sigEl) {
+      if (nextSig) {
+        sigEl.innerHTML = renderSignatureInnerHtml(nextSig);
+      } else {
+        sigEl.remove();
       }
-      if (trimmedEnd.endsWith(markerCompact)) {
-        const bodyPart = trimmedEnd
-          .slice(0, trimmedEnd.length - markerCompact.length)
-          .replace(/\n+$/, "");
-        editorRef.current.innerText = nextSig
-          ? bodyPart
-            ? `${bodyPart}\n\n--\n${nextSig}`
-            : `\n\n--\n${nextSig}`
-          : bodyPart;
-        return;
+      return;
+    }
+
+    // 兼容历史纯文本草稿或无标记节点：若不含富文本子标签则做文本替换，否则仅追加签名节点不破坏原有富文本
+    const hasRichTags = Boolean(
+      el.querySelector("b, strong, i, em, u, font, span, img, table, ul, ol, a")
+    );
+    if (!hasRichTags) {
+      const normalized = (el.innerText ?? "").replace(/\r\n/g, "\n");
+      if (prevSig) {
+        const markerWithBlank = `\n\n--\n${prevSig}`;
+        const markerCompact = `--\n${prevSig}`;
+        const trimmedEnd = normalized.trimEnd();
+        if (trimmedEnd.endsWith(markerWithBlank)) {
+          const bodyPart = trimmedEnd.slice(0, trimmedEnd.length - markerWithBlank.length);
+          el.innerHTML = `${escapeHtml(bodyPart).replace(/\n/g, "<br />")}${
+            nextSig
+              ? `<div data-juyou-signature="true">${renderSignatureInnerHtml(nextSig)}</div>`
+              : ""
+          }`;
+          return;
+        }
+        if (trimmedEnd.endsWith(markerCompact)) {
+          const bodyPart = trimmedEnd
+            .slice(0, trimmedEnd.length - markerCompact.length)
+            .replace(/\n+$/, "");
+          el.innerHTML = `${escapeHtml(bodyPart).replace(/\n/g, "<br />")}${
+            nextSig
+              ? `<div data-juyou-signature="true">${renderSignatureInnerHtml(nextSig)}</div>`
+              : ""
+          }`;
+          return;
+        }
       }
     }
-    if (nextSig && !normalized.includes("\n--\n") && !normalized.startsWith("--\n")) {
-      const base = normalized.trimEnd();
-      editorRef.current.innerText = base
-        ? `${base}\n\n--\n${nextSig}`
-        : `\n\n--\n${nextSig}`;
+    if (nextSig) {
+      const wrapper = document.createElement("div");
+      wrapper.setAttribute("data-juyou-signature", "true");
+      wrapper.innerHTML = renderSignatureInnerHtml(nextSig);
+      el.appendChild(wrapper);
     }
   };
 
@@ -386,11 +432,12 @@ export default function ComposeModal({
     setDraftNotice(null);
     setErrorMsg(null);
     let initialPlainText = draft?.initialText ?? "";
+    let initialHtmlText = "";
     if (editorRef.current) {
       if (draft?.initialHtml) {
         editorRef.current.innerHTML = DOMPurify.sanitize(draft.initialHtml, {
           USE_PROFILES: { html: true },
-          ADD_ATTR: ["target", "style", "align", "color", "face", "size"],
+          ADD_ATTR: ["target", "style", "align", "color", "face", "size", "data-juyou-signature"],
           FORBID_TAGS: ["script", "iframe", "object", "embed", "form"],
         });
         initialPlainText = editorRef.current.innerText ?? "";
@@ -399,14 +446,16 @@ export default function ComposeModal({
         const perAccSig = accountSignatures?.[defaultAcc]?.trim();
         const sig = perAccSig || mailSignature.trim();
         if (sig && !draft?.draftId) {
-          initialPlainText = baseText
-            ? `${baseText}\n\n--\n${sig}`
-            : `\n\n--\n${sig}`;
-          editorRef.current.innerText = initialPlainText;
+          const baseHtml = baseText
+            ? `<div>${escapeHtml(baseText).replace(/\r?\n/g, "<br />")}</div>`
+            : "<div><br /></div>";
+          editorRef.current.innerHTML = `${baseHtml}<div data-juyou-signature="true">${renderSignatureInnerHtml(sig)}</div>`;
+          initialPlainText = editorRef.current.innerText ?? "";
         } else {
           editorRef.current.innerText = baseText;
         }
       }
+      initialHtmlText = editorRef.current.innerHTML ?? "";
       setTimeout(() => {
         const el = editorRef.current;
         if (!el) return;
@@ -422,11 +471,13 @@ export default function ComposeModal({
       }, 0);
     }
     savedSnapshotRef.current = buildSnapshot(
+      defaultAcc,
       draft?.to ?? "",
       draft?.cc ?? "",
       draft?.bcc ?? "",
       draft?.subject ?? "",
       initialPlainText,
+      initialHtmlText,
       draft?.initialAttachments ?? []
     );
   }, [open, draft, mailSignature, accountSignatures]);
@@ -473,6 +524,7 @@ export default function ComposeModal({
 
   const handleSaveDraft = async () => {
     const reqSession = sessionSeqRef.current;
+    const reqAccountId = accountId;
     const reqTo = to;
     const reqCc = cc;
     const reqBcc = bcc;
@@ -481,11 +533,13 @@ export default function ComposeModal({
     const reqHtml = editorRef.current?.innerHTML ?? "";
     const reqPlain = editorRef.current?.innerText ?? "";
     const reqSnap = buildSnapshot(
+      reqAccountId,
       reqTo,
       reqCc,
       reqBcc,
       reqSubject,
       reqPlain,
+      reqHtml,
       reqAttachments
     );
 
@@ -495,7 +549,7 @@ export default function ComposeModal({
     try {
       const saved: LocalDraft = await saveDraft({
         id: activeDraftId,
-        accountId,
+        accountId: reqAccountId,
         mode: draft?.mode ?? "new",
         toText: reqTo,
         ccText: reqCc,
@@ -513,6 +567,12 @@ export default function ComposeModal({
         inReplyTo: draft?.inReplyTo ?? null,
         referencesHeader: draft?.references ?? null,
       });
+      // 若草稿保存期间邮件已经发出，立即清理迟到落库的残留草稿，防止再次误发
+      if (sentSessionRef.current === reqSession) {
+        await deleteDraft(saved.id).catch(() => {});
+        onDraftChanged?.();
+        return;
+      }
       onDraftChanged?.();
       // 若保存期间已关闭窗口或切换至另一封草稿，严禁覆盖当前草稿 ID 与快照
       if (reqSession !== sessionSeqRef.current) {
@@ -522,11 +582,13 @@ export default function ComposeModal({
       // 快照严格记录实际提交保存的内容，避免保存期间新增输入被误判为已保存
       savedSnapshotRef.current = reqSnap;
       const latestSnap = buildSnapshot(
+        accountIdRef.current,
         toRef.current,
         ccRef.current,
         bccRef.current,
         subjectRef.current,
         editorRef.current?.innerText ?? "",
+        editorRef.current?.innerHTML ?? "",
         attachmentsRef.current
       );
       setDraftNotice(
@@ -595,6 +657,7 @@ export default function ComposeModal({
       }
     }
 
+    const sendSession = sessionSeqRef.current;
     setSending(true);
     try {
       const msg = await sendEmail({
@@ -609,6 +672,8 @@ export default function ComposeModal({
         references: draft?.references ?? null,
         attachmentPaths: attachments,
       });
+      sentSessionRef.current = sendSession;
+      sessionSeqRef.current += 1;
       if (activeDraftId) {
         await deleteDraft(activeDraftId).catch(() => {});
         onDraftChanged?.();

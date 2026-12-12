@@ -351,6 +351,8 @@ export default function App() {
   viewRef.current = view;
   const searchQueryRef = useRef(searchQuery);
   searchQueryRef.current = searchQuery;
+  const selectedIdRef = useRef<number | null>(selectedId);
+  selectedIdRef.current = selectedId;
   const folderAutoSyncTsRef = useRef<Record<number, number>>({});
 
   const handleChangeAutoLoadRemoteImages = (next: boolean) => {
@@ -747,6 +749,8 @@ export default function App() {
         })
         .catch((err) => {
           if (searchSeq !== searchRequestSeqRef.current) return;
+          // 搜索失败时必须清空旧列表，防止旧收件箱留在搜索结果区被误操作
+          setMessages([]);
           showToast(`搜索失败：${String(err)}`);
         })
         .finally(() => {
@@ -1092,6 +1096,12 @@ export default function App() {
           return list.join(", ");
         })()
       : "";
+    const ancestorRefs = Array.from(
+      new Set([
+        ...(d.references ?? []).filter((r) => r && r.trim().length > 0),
+        ...(d.messageId && d.messageId.trim().length > 0 ? [d.messageId] : []),
+      ])
+    ).join(" ");
     setComposeDraft({
       mode: replyAll ? "reply_all" : "reply",
       accountId: d.accountId,
@@ -1108,7 +1118,7 @@ export default function App() {
         subject: d.subject,
       },
       inReplyTo: d.messageId,
-      references: d.messageId,
+      references: ancestorRefs || d.messageId,
     });
     setComposeOpen(true);
   };
@@ -1289,12 +1299,21 @@ export default function App() {
     const visible = new Set(displayedMessages.map((m) => m.id));
     const ids = Array.from(selectedIds).filter((id) => visible.has(id));
     if (ids.length === 0 || !targetFolderId) return;
+    const originView = viewRef.current;
     setBatchBusy(true);
     try {
-      await batchMoveMessages(ids, targetFolderId);
+      const moved = await batchMoveMessages(ids, targetFolderId);
+      if (moved === 0) {
+        showToast("选中邮件已在目标文件夹中，无需移动");
+        setSelectedIds(new Set());
+        setMultiSelectMode(false);
+        return;
+      }
       const idSet = new Set(ids);
-      setMessages((prev) => prev.filter((m) => !idSet.has(m.id)));
-      if (selectedId && idSet.has(selectedId)) {
+      if (isSameViewTarget(viewRef.current, originView)) {
+        setMessages((prev) => prev.filter((m) => !idSet.has(m.id)));
+      }
+      if (selectedIdRef.current !== null && idSet.has(selectedIdRef.current)) {
         setSelectedId(null);
         setDetail(null);
         setThreadItems([]);
@@ -1302,7 +1321,7 @@ export default function App() {
       await refreshSidebar();
       const targetName =
         folders.find((f) => f.id === targetFolderId)?.name ?? "目标文件夹";
-      showToast(`已将 ${ids.length} 封邮件移动到「${targetName}」`);
+      showToast(`已将 ${moved} 封邮件移动到「${targetName}」`);
       setSelectedIds(new Set());
       setMultiSelectMode(false);
     } catch (err) {
@@ -1371,10 +1390,13 @@ export default function App() {
   };
 
   const handleDeleteMessage = async (id: number) => {
+    const originView = viewRef.current;
     try {
       await deleteMessage(id, false);
-      setMessages((prev) => prev.filter((m) => m.id !== id));
-      if (selectedId === id) {
+      if (isSameViewTarget(viewRef.current, originView)) {
+        setMessages((prev) => prev.filter((m) => m.id !== id));
+      }
+      if (selectedIdRef.current === id) {
         setSelectedId(null);
         setDetail(null);
         setThreadItems([]);
@@ -1393,8 +1415,10 @@ export default function App() {
         if (window.confirm(confirmMsg)) {
           try {
             await deleteMessage(id, true);
-            setMessages((prev) => prev.filter((m) => m.id !== id));
-            if (selectedId === id) {
+            if (isSameViewTarget(viewRef.current, originView)) {
+              setMessages((prev) => prev.filter((m) => m.id !== id));
+            }
+            if (selectedIdRef.current === id) {
               setSelectedId(null);
               setDetail(null);
               setThreadItems([]);
@@ -1412,10 +1436,13 @@ export default function App() {
   };
 
   const handleMoveMessage = async (id: number, targetFolderId: number) => {
+    const originView = viewRef.current;
     try {
       await moveMessage(id, targetFolderId);
-      setMessages((prev) => prev.filter((m) => m.id !== id));
-      if (selectedId === id) {
+      if (isSameViewTarget(viewRef.current, originView)) {
+        setMessages((prev) => prev.filter((m) => m.id !== id));
+      }
+      if (selectedIdRef.current === id) {
         setSelectedId(null);
         setDetail(null);
         setThreadItems([]);

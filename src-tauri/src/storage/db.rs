@@ -74,6 +74,7 @@ pub struct MessageDetail {
     pub folder_id: i64,
     pub uid: u32,
     pub message_id: Option<String>,
+    pub references: Vec<String>,
     pub subject: String,
     pub from_name: String,
     pub from_addr: String,
@@ -982,7 +983,7 @@ impl Database {
         let mut conn = self.conn.lock().expect("数据库锁异常");
         let tx = conn.transaction()?;
 
-        // 事务内校验当前文件夹代次，防止邮箱重建后将旧代次历史邮件头写进新代次
+        // 事务内校验当前文件夹代次，防止邮箱重建或账号重置后将旧代次历史邮件头写进新代次
         let current_uid_validity: Option<u32> = tx
             .query_row(
                 "SELECT uid_validity FROM folders WHERE id = ?1",
@@ -994,7 +995,7 @@ impl Database {
             tx.commit()?;
             return Ok(0);
         };
-        if expected_uid_validity != 0 && current_uv != 0 && current_uv != expected_uid_validity {
+        if expected_uid_validity != 0 && current_uv != expected_uid_validity {
             tx.commit()?;
             return Ok(0);
         }
@@ -1288,7 +1289,8 @@ impl Database {
             })
         };
 
-        let use_fts = trimmed.chars().count() >= 3 && !trimmed.contains('"');
+        let has_like_special = trimmed.contains('%') || trimmed.contains('_');
+        let use_fts = trimmed.chars().count() >= 3 && !trimmed.contains('"') && !has_like_special;
 
         if use_fts {
             let fts_query = format!("\"{}\"", trimmed.replace('"', "\"\""));
@@ -1327,7 +1329,11 @@ impl Database {
             }
         }
 
-        let like_pat = format!("%{trimmed}%");
+        let escaped = trimmed
+            .replace('\\', "\\\\")
+            .replace('%', "\\%")
+            .replace('_', "\\_");
+        let like_pat = format!("%{escaped}%");
         if let Some(aid) = account_id {
             let mut stmt = conn.prepare(
                 "SELECT m.id, m.account_id, a.email, m.folder_id, m.uid,
@@ -1336,7 +1342,12 @@ impl Database {
                  FROM messages m
                  JOIN accounts a ON a.id = m.account_id
                  WHERE m.account_id = ?1
-                   AND (m.subject LIKE ?2 OR m.from_name LIKE ?2 OR m.from_addr LIKE ?2 OR m.snippet LIKE ?2)
+                   AND (
+                     m.subject LIKE ?2 ESCAPE '\\'
+                     OR m.from_name LIKE ?2 ESCAPE '\\'
+                     OR m.from_addr LIKE ?2 ESCAPE '\\'
+                     OR m.snippet LIKE ?2 ESCAPE '\\'
+                   )
                  ORDER BY m.date_ts DESC
                  LIMIT ?3",
             )?;
@@ -1351,7 +1362,10 @@ impl Database {
                         m.is_seen, m.is_flagged, m.has_attachments, m.body_fetched
                  FROM messages m
                  JOIN accounts a ON a.id = m.account_id
-                 WHERE m.subject LIKE ?1 OR m.from_name LIKE ?1 OR m.from_addr LIKE ?1 OR m.snippet LIKE ?1
+                 WHERE m.subject LIKE ?1 ESCAPE '\\'
+                    OR m.from_name LIKE ?1 ESCAPE '\\'
+                    OR m.from_addr LIKE ?1 ESCAPE '\\'
+                    OR m.snippet LIKE ?1 ESCAPE '\\'
                  ORDER BY m.date_ts DESC
                  LIMIT ?2",
             )?;
@@ -1394,7 +1408,7 @@ impl Database {
                  OR (?5 != '' AND (message_id = ?5 OR in_reply_to = ?5 OR references_json LIKE ?6))
                  OR (?7 != '' AND subject LIKE ?7)
                )
-             ORDER BY date_ts ASC, uid ASC
+             ORDER BY (id = ?2) DESC, date_ts DESC, uid DESC
              LIMIT 50",
         )?;
 
@@ -1454,7 +1468,50 @@ impl Database {
                 filtered.push(item);
             }
         }
+        // 取完最新 50 封（且保证当前邮件在列）后，按时间升序排回时间线展示
+        filtered.sort_by_key(|item| (item.date_ts, item.id));
         Ok(filtered)
+    }
+
+    pub fn get_message_references(
+        &self,
+        message_id: i64,
+    ) -> Result<Vec<String>, rusqlite::Error> {
+        let conn = self.conn.lock().expect("数据库锁异常");
+        let raw: Option<Option<String>> = conn
+            .query_row(
+                "SELECT references_json FROM messages WHERE id = ?1",
+                params![message_id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        let refs_json = raw.flatten().unwrap_or_default();
+        Ok(serde_json::from_str(&refs_json).unwrap_or_default())
+    }
+
+    pub fn get_messages_rfc_ids(
+        &self,
+        message_ids: &[i64],
+    ) -> Result<std::collections::HashMap<u32, String>, rusqlite::Error> {
+        let mut map = std::collections::HashMap::new();
+        if message_ids.is_empty() {
+            return Ok(map);
+        }
+        let conn = self.conn.lock().expect("数据库锁异常");
+        let mut stmt = conn.prepare("SELECT uid, message_id FROM messages WHERE id = ?1")?;
+        for &id in message_ids {
+            if let Some((uid, mid)) = stmt
+                .query_row(params![id], |r| {
+                    Ok((r.get::<_, i64>(0)? as u32, r.get::<_, Option<String>>(1)?))
+                })
+                .optional()?
+            {
+                if let Some(m) = mid.filter(|s| !s.trim().is_empty()) {
+                    map.insert(uid, m);
+                }
+            }
+        }
+        Ok(map)
     }
 
     pub fn list_all_attachments(
@@ -1968,5 +2025,47 @@ mod tests {
             .unwrap();
         assert_eq!(valid_inserted, 1);
         assert_eq!(db.get_folder_uid_bounds(folder.id).unwrap(), Some((5, 20, 2)));
+
+        // 账号重置将 uid_validity 清零后，携带原代次 11 的旧历史回填必须被拦截
+        db.reset_account_sync_state(&acc.id).unwrap();
+        let after_reset = db
+            .insert_older_headers(&acc.id, folder.id, 11, &[make_header(3)])
+            .unwrap();
+        assert_eq!(after_reset, 0);
+        assert!(db.get_folder_uid_bounds(folder.id).unwrap().is_none());
+    }
+
+    #[test]
+    fn search_messages_escapes_literal_percent_and_long_thread_includes_current() {
+        let db = open_temp_db("search_thread");
+        let acc = make_account("acc-st");
+        db.insert_account(&acc).unwrap();
+        let folder = db.upsert_folder(&acc.id, "收件箱", "INBOX", "inbox").unwrap();
+
+        let mut headers = Vec::new();
+        for uid in 1..=60u32 {
+            let mut h = make_header(uid);
+            h.subject = if uid == 60 {
+                "Re: 长会话进度 100% 完成".to_string()
+            } else {
+                "Re: 长会话进度".to_string()
+            };
+            h.date_ts = 1000 + uid as i64;
+            headers.push(h);
+        }
+        db.commit_synced_headers(&acc.id, folder.id, 0, 0, 5, false, 60, &headers)
+            .unwrap();
+
+        // 字面 "%" 只能匹配真正包含 "%" 的那 1 封，绝不能当作 SQL 通配符匹配全部 60 封
+        let matched = db.search_messages("%", Some(&acc.id), 100).unwrap();
+        assert_eq!(matched.len(), 1);
+        assert_eq!(matched[0].uid, 60);
+
+        // 60 封长会话查询必须包含最新的第 60 封当前邮件，且按时间升序排列
+        let list = db.list_messages("folder", Some(&acc.id), Some(folder.id), 10, 0).unwrap();
+        let newest_id = list[0].id;
+        let thread = db.list_thread_messages(newest_id).unwrap();
+        assert!(thread.iter().any(|t| t.id == newest_id));
+        assert!(thread.windows(2).all(|w| w[0].date_ts <= w[1].date_ts));
     }
 }
