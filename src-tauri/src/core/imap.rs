@@ -6,6 +6,7 @@ use async_imap::{Authenticator, Session};
 use base64::Engine;
 use futures::TryStreamExt;
 use rustls::pki_types::ServerName;
+use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::sync::{Arc, Mutex, OnceLock};
@@ -20,68 +21,6 @@ pub type ImapSession = Session<TlsStream<proxy::ProxyStream>>;
 
 static FOLDER_SYNC_LOCKS: OnceLock<Mutex<HashMap<i64, Arc<tokio::sync::Mutex<()>>>>> =
     OnceLock::new();
-
-type MoveCopyKey = (String, String, u32, u32, String);
-static COPIED_MOVE_TRACKER: OnceLock<Mutex<HashSet<MoveCopyKey>>> = OnceLock::new();
-
-fn mark_move_copied(
-    account_id: &str,
-    from_folder: &str,
-    uid_validity: u32,
-    uids: &[u32],
-    to_folder: &str,
-) {
-    let set = COPIED_MOVE_TRACKER.get_or_init(|| Mutex::new(HashSet::new()));
-    let mut guard = set.lock().unwrap_or_else(|e| e.into_inner());
-    for &uid in uids {
-        guard.insert((
-            account_id.to_string(),
-            from_folder.to_string(),
-            uid_validity,
-            uid,
-            to_folder.to_string(),
-        ));
-    }
-}
-
-#[cfg(test)]
-fn is_move_copied(
-    account_id: &str,
-    from_folder: &str,
-    uid_validity: u32,
-    uid: u32,
-    to_folder: &str,
-) -> bool {
-    let set = COPIED_MOVE_TRACKER.get_or_init(|| Mutex::new(HashSet::new()));
-    let guard = set.lock().unwrap_or_else(|e| e.into_inner());
-    guard.contains(&(
-        account_id.to_string(),
-        from_folder.to_string(),
-        uid_validity,
-        uid,
-        to_folder.to_string(),
-    ))
-}
-
-fn clear_move_copied(
-    account_id: &str,
-    from_folder: &str,
-    uid_validity: u32,
-    uids: &[u32],
-    to_folder: &str,
-) {
-    let set = COPIED_MOVE_TRACKER.get_or_init(|| Mutex::new(HashSet::new()));
-    let mut guard = set.lock().unwrap_or_else(|e| e.into_inner());
-    for &uid in uids {
-        guard.remove(&(
-            account_id.to_string(),
-            from_folder.to_string(),
-            uid_validity,
-            uid,
-            to_folder.to_string(),
-        ));
-    }
-}
 
 /// 按 folder_id 串行协调后台 IDLE 与手动同步任务，防止并发写回导致代次或游标倒退
 pub fn folder_sync_lock(folder_id: i64) -> Arc<tokio::sync::Mutex<()>> {
@@ -476,14 +415,10 @@ async fn select_and_verify_uid_validity(
         .select(remote_folder)
         .await
         .with_context(|| format!("选择文件夹失败: {remote_folder}"))?;
-    if expected_uid_validity != 0 {
-        if let Some(server_uv) = mailbox.uid_validity {
-            if server_uv != expected_uid_validity {
-                return Err(anyhow!(
-                    "文件夹 {remote_folder} 已在服务端重建（UIDVALIDITY 变更），已中止操作以防误操作，请先点击刷新同步"
-                ));
-            }
-        }
+    if expected_uid_validity != 0 && mailbox.uid_validity != Some(expected_uid_validity) {
+        return Err(anyhow!(
+            "文件夹 {remote_folder} 的 UIDVALIDITY 已变更或无法确认，请先刷新同步"
+        ));
     }
     Ok(())
 }
@@ -575,28 +510,106 @@ pub async fn update_remote_flag(
     Ok(())
 }
 
-/// 只读检查目标文件夹当前是否仍存在指定 Message-ID 的邮件（用于回退 COPY 重试时防丢信且防重复副本）
-async fn target_folder_has_message_id(
+// IMAP SEARCH 只做候选筛选。UID 在不同文件夹中没有对应关系，Message-ID 也不一定唯一。
+type Fingerprint = (usize, [u8; 32]);
+
+async fn fetch_fingerprints(
     session: &mut ImapSession,
-    to_folder: &str,
-    rfc_message_id: &str,
+    uid_set: &str,
+) -> Result<HashMap<u32, Fingerprint>> {
+    let mut stream = session.uid_fetch(uid_set, "(UID BODY.PEEK[])").await?;
+    let mut hashes = HashMap::new();
+    while let Some(fetch) = stream.try_next().await? {
+        if let (Some(uid), Some(bytes)) = (fetch.uid, fetch.body()) {
+            if !bytes.is_empty() {
+                hashes.insert(uid, (bytes.len(), Sha256::digest(bytes).into()));
+            }
+        }
+    }
+    Ok(hashes)
+}
+
+fn claim_copy(
+    expected: &Fingerprint,
+    candidates: &HashMap<u32, Fingerprint>,
+    used: &mut HashSet<u32>,
 ) -> bool {
-    let trimmed = rfc_message_id
-        .trim()
-        .trim_start_matches('<')
-        .trim_end_matches('>')
-        .trim();
-    if trimmed.is_empty() || trimmed.contains(['"', '\\', '\r', '\n']) {
-        return false;
+    candidates
+        .iter()
+        .any(|(&uid, actual)| actual == expected && used.insert(uid))
+}
+
+fn uid_list(uids: &[u32]) -> String {
+    uids.iter()
+        .map(u32::to_string)
+        .collect::<Vec<_>>()
+        .join(",")
+}
+
+// 兼容没有 UIDPLUS 映射、缺少 Message-ID 以及应用重启后的重试。
+// 在目标目录中一份副本只能对应一个源 UID。检查失败时不对源件写入删除标志。
+async fn unconfirmed_copies(
+    session: &mut ImapSession,
+    target: &str,
+    validity: &mut Option<u32>,
+    uids: &[u32],
+    hashes: &HashMap<u32, Fingerprint>,
+    message_ids: Option<&HashMap<u32, String>>,
+    used: &mut HashSet<u32>,
+) -> Result<Vec<u32>> {
+    let mailbox = session
+        .examine(target)
+        .await
+        .context("无法核对目标文件夹，已保留源邮件")?;
+    let current = mailbox
+        .uid_validity
+        .filter(|v| *v != 0)
+        .context("无法确认目标文件夹的 UIDVALIDITY")?;
+    if *validity.get_or_insert(current) != current {
+        return Err(anyhow!("目标文件夹已重建，已停止移动，请刷新后重试"));
     }
-    if session.examine(to_folder).await.is_err() {
-        return false;
+    let mut missing = Vec::new();
+    for &uid in uids {
+        let expected = hashes
+            .get(&uid)
+            .context("源邮件内容无法确认，请刷新后重试")?;
+        if mailbox.exists == 0 {
+            missing.push(uid);
+            continue;
+        }
+        let mut query = format!("LARGER {} SMALLER {}", expected.0 - 1, expected.0 + 1);
+        if let Some(mid) = message_ids.and_then(|ids| ids.get(&uid)) {
+            let mid = mid.trim().trim_matches(['<', '>']);
+            if !mid.is_empty()
+                && mid
+                    .bytes()
+                    .all(|b| b.is_ascii_graphic() && b != b'"' && b != b'\\')
+            {
+                query.push_str(&format!(" HEADER Message-ID \"{mid}\""));
+            }
+        }
+        let candidates = session
+            .uid_search(query)
+            .await
+            .context("目标邮件查找失败，已保留源邮件")?;
+        let available: Vec<_> = candidates.difference(used).copied().collect();
+        let mut confirmed = false;
+        for group in available.chunks(32) {
+            let mut copies = fetch_fingerprints(session, &uid_list(group)).await?;
+            if group.iter().any(|id| !copies.contains_key(id)) {
+                return Err(anyhow!("无法核实目标邮件内容，请刷新后重试"));
+            }
+            copies.retain(|id, _| group.contains(id));
+            if claim_copy(expected, &copies, used) {
+                confirmed = true;
+                break;
+            }
+        }
+        if !confirmed {
+            missing.push(uid);
+        }
     }
-    let query = format!("HEADER Message-ID \"{trimmed}\"");
-    match session.uid_search(&query).await {
-        Ok(uids) => !uids.is_empty(),
-        Err(_) => false,
-    }
+    Ok(missing)
 }
 
 pub async fn move_remote_message(
@@ -609,70 +622,18 @@ pub async fn move_remote_message(
     uid: u32,
     rfc_message_id: Option<&str>,
 ) -> Result<()> {
-    if from_folder == to_folder {
-        return Ok(());
-    }
-    let mut session = connect_and_login(
-        &account.imap_host,
-        account.imap_port,
-        &account.email,
+    let ids = rfc_message_id.map(|mid| HashMap::from([(uid, mid.to_owned())]));
+    move_remote_messages_batch(
+        account,
         credential,
-        &account.auth_type,
         proxy_cfg,
-    )
-    .await?;
-    select_and_verify_uid_validity(&mut session, from_folder, expected_uid_validity).await?;
-
-    let uid_str = uid.to_string();
-    // 1. 优先尝试 RFC 6851 原子 UID MOVE（支持时一步到位，零副本零丢信）
-    if session.uid_mv(&uid_str, to_folder).await.is_ok() {
-        clear_move_copied(
-            &account.id,
-            from_folder,
-            expected_uid_validity,
-            &[uid],
-            to_folder,
-        );
-        let _ = session.logout().await;
-        return Ok(());
-    }
-
-    // 2. 不支持 UID MOVE 时回退 COPY + 删源：若服务端已存在相同 Message-ID 的副本，跳过重复 COPY；
-    //    若目标副本已被其他客户端删除（查不到），绝不盲目删源，必须重新 COPY 保底绝不丢信！
-    let verified_target_copy = if let Some(mid) = rfc_message_id.filter(|s| !s.trim().is_empty()) {
-        let exists = target_folder_has_message_id(&mut session, to_folder, mid).await;
-        select_and_verify_uid_validity(&mut session, from_folder, expected_uid_validity).await?;
-        exists
-    } else {
-        false
-    };
-
-    if !verified_target_copy {
-        session
-            .uid_copy(&uid_str, to_folder)
-            .await
-            .with_context(|| format!("复制邮件到目标文件夹 {to_folder} 失败"))?;
-        mark_move_copied(
-            &account.id,
-            from_folder,
-            expected_uid_validity,
-            &[uid],
-            to_folder,
-        );
-    }
-
-    uid_store_checked(&mut session, &uid_str, "+FLAGS.SILENT (\\Deleted)").await?;
-    uid_expunge_checked(&mut session, &uid_str).await?;
-    clear_move_copied(
-        &account.id,
         from_folder,
         expected_uid_validity,
-        &[uid],
         to_folder,
-    );
-
-    let _ = session.logout().await;
-    Ok(())
+        &[uid],
+        ids.as_ref(),
+    )
+    .await
 }
 
 pub async fn delete_remote_message(
@@ -780,6 +741,9 @@ pub async fn move_remote_messages_batch(
     if uids.is_empty() || from_folder == to_folder {
         return Ok(());
     }
+    if expected_uid_validity == 0 {
+        return Err(anyhow!("源文件夹尚未完成同步，无法安全移动"));
+    }
     let mut session = connect_and_login(
         &account.imap_host,
         account.imap_port,
@@ -791,75 +755,65 @@ pub async fn move_remote_messages_batch(
     .await?;
     select_and_verify_uid_validity(&mut session, from_folder, expected_uid_validity).await?;
 
+    let mut used = HashSet::new();
+    let mut target_validity = None;
+    let mut fallback = false;
     for chunk in uids.chunks(100) {
-        let uid_set = chunk
-            .iter()
-            .map(|u| u.to_string())
-            .collect::<Vec<_>>()
-            .join(",");
-
-        if session.uid_mv(&uid_set, to_folder).await.is_ok() {
-            clear_move_copied(
-                &account.id,
-                from_folder,
-                expected_uid_validity,
-                chunk,
-                to_folder,
-            );
-            continue;
-        }
-
-        // 不支持 UID MOVE 时，对每封有 Message-ID 的邮件核实目标文件夹是否仍存活副本，确保不丢信且不重复复制
-        let mut need_copy = Vec::new();
-        let mut switched_folder = false;
-        for &uid in chunk {
-            let exists_in_target = if let Some(mid) = rfc_message_ids
-                .and_then(|m| m.get(&uid))
-                .filter(|s| !s.trim().is_empty())
-            {
-                switched_folder = true;
-                target_folder_has_message_id(&mut session, to_folder, mid).await
-            } else {
-                false
-            };
-            if !exists_in_target {
-                need_copy.push(uid);
+        let uid_set = uid_list(chunk);
+        if !fallback {
+            match session.uid_mv(&uid_set, to_folder).await {
+                Ok(()) => continue,
+                Err(async_imap::error::Error::Bad(_)) => fallback = true,
+                Err(e) => return Err(e).context("移动未确认，请刷新核对后再试"),
             }
         }
-        if switched_folder {
+        let hashes = fetch_fingerprints(&mut session, &uid_set).await?;
+        let mut confirmed = used.clone();
+        let missing = unconfirmed_copies(
+            &mut session,
+            to_folder,
+            &mut target_validity,
+            chunk,
+            &hashes,
+            rfc_message_ids,
+            &mut confirmed,
+        )
+        .await?;
+        if !missing.is_empty() {
             select_and_verify_uid_validity(&mut session, from_folder, expected_uid_validity)
                 .await?;
-        }
-
-        if !need_copy.is_empty() {
-            let copy_set = need_copy
-                .iter()
-                .map(|u| u.to_string())
-                .collect::<Vec<_>>()
-                .join(",");
-            session
-                .uid_copy(&copy_set, to_folder)
-                .await
-                .with_context(|| format!("批量复制邮件到目标文件夹 {to_folder} 失败"))?;
-            mark_move_copied(
-                &account.id,
-                from_folder,
-                expected_uid_validity,
-                &need_copy,
-                to_folder,
+            // async-imap 的 uid_copy 直接拼接邮箱名，需要自行按 IMAP quoted string 编码。
+            let quoted = format!(
+                "\"{}\"",
+                to_folder.replace('\\', "\\\\").replace('"', "\\\"")
             );
+            session
+                .uid_copy(uid_list(&missing), quoted)
+                .await
+                .context("复制失败，已保留源邮件")?;
+            confirmed = used.clone();
+            let remaining = unconfirmed_copies(
+                &mut session,
+                to_folder,
+                &mut target_validity,
+                chunk,
+                &hashes,
+                rfc_message_ids,
+                &mut confirmed,
+            )
+            .await?;
+            if !remaining.is_empty() {
+                return Err(anyhow!(
+                    "目标仍有 {} 封邮件未确认，已保留本批源邮件，请刷新后重试",
+                    remaining.len()
+                ));
+            }
         }
+        used = confirmed;
+        select_and_verify_uid_validity(&mut session, from_folder, expected_uid_validity).await?;
         uid_store_checked(&mut session, &uid_set, "+FLAGS.SILENT (\\Deleted)").await?;
         uid_expunge_checked(&mut session, &uid_set).await?;
-        clear_move_copied(
-            &account.id,
-            from_folder,
-            expected_uid_validity,
-            chunk,
-            to_folder,
-        );
     }
-
     let _ = session.logout().await;
     Ok(())
 }
@@ -1090,14 +1044,16 @@ mod tests {
 
     #[test]
     fn move_copy_tracker_prevents_duplicate_copy_on_retry() {
-        let acc = format!("acc-{}", uuid::Uuid::new_v4());
-        assert!(!is_move_copied(&acc, "INBOX", 10, 42, "Archive"));
-        mark_move_copied(&acc, "INBOX", 10, &[42], "Archive");
-        assert!(is_move_copied(&acc, "INBOX", 10, 42, "Archive"));
-        // 不同代次或不同目标文件夹不冲突
-        assert!(!is_move_copied(&acc, "INBOX", 11, 42, "Archive"));
-        assert!(!is_move_copied(&acc, "INBOX", 10, 42, "Trash"));
-        clear_move_copied(&acc, "INBOX", 10, &[42], "Archive");
-        assert!(!is_move_copied(&acc, "INBOX", 10, 42, "Archive"));
+        let expected = (42, [1u8; 32]);
+        let other = (42, [2u8; 32]);
+        let mut used = HashSet::new();
+        let mut candidates = HashMap::from([(12, other)]);
+        assert!(!claim_copy(&expected, &candidates, &mut used));
+        candidates.insert(13, expected);
+        assert!(claim_copy(&expected, &candidates, &mut used));
+        assert!(!claim_copy(&expected, &candidates, &mut used));
+        candidates.remove(&13);
+        assert!(!claim_copy(&expected, &candidates, &mut HashSet::new()));
+        assert!(claim_copy(&other, &candidates, &mut used));
     }
 }

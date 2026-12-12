@@ -5,13 +5,17 @@ use crate::storage::db::{
 };
 use crate::AppState;
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 use tauri::{AppHandle, Emitter, Manager, State};
+use tauri_plugin_dialog::DialogExt;
 use tauri_plugin_opener::OpenerExt;
 use uuid::Uuid;
+
+// 保存草稿与清理引用文件之间不能出现“已读完引用但尚未删除”的空窗。
+static DRAFT_FILES: tokio::sync::RwLock<()> = tokio::sync::RwLock::const_new(());
 
 static MESSAGE_DETAIL_LOCKS: OnceLock<Mutex<HashMap<i64, Arc<tokio::sync::Mutex<()>>>>> =
     OnceLock::new();
@@ -475,8 +479,6 @@ pub async fn update_account(
         .await
         .map_err(|e| format!("新授权码或服务器连接验证失败: {e:#}"))?;
         let _ = session.logout().await;
-        keyring::save_password(&existing.id, pwd)
-            .map_err(|e| format!("更新系统凭据失败: {e:#}"))?;
     } else if host_changed {
         let cred = oauth::resolve_credential(&state.db, &existing, &proxy_cfg)
             .await
@@ -494,6 +496,16 @@ pub async fn update_account(
         let _ = session.logout().await;
     }
 
+    let cleanup = if host_changed {
+        let guard = DRAFT_FILES.write().await;
+        Some((guard, draft_file_keys(&state, None)?))
+    } else {
+        None
+    };
+    if let Some(ref pwd) = new_password {
+        keyring::save_password(&existing.id, pwd)
+            .map_err(|e| format!("更新系统凭据失败: {e:#}"))?;
+    }
     state
         .db
         .update_account(
@@ -507,32 +519,18 @@ pub async fn update_account(
         )
         .map_err(|e| format!("保存账号配置失败: {e}"))?;
 
-    // 若更换了 IMAP 主机，重置该账号同步代次与游标并安全清理旧缓存（不跟随符号链接）
-    if imap_host != existing.imap_host {
-        let _ = state.db.reset_account_sync_state(&existing.id);
-        let account_cache = state.cache_dir.join(&existing.id);
-        if account_cache.exists() && !is_symlink_or_reparse_point(&account_cache) {
-            if let (Ok(base_canon), Ok(target_canon)) = (
-                std::fs::canonicalize(&state.cache_dir),
-                std::fs::canonicalize(&account_cache),
-            ) {
-                if target_canon.starts_with(&base_canon) && target_canon != base_canon {
-                    let dir_to_clean = target_canon.clone();
-                    let _ = tokio::task::spawn_blocking(move || {
-                        remove_dir_contents_best_effort(&dir_to_clean);
-                        let _ = std::fs::remove_dir(&dir_to_clean);
-                    })
-                    .await;
-                }
-            }
-        }
-    }
+    let cleaned = if let Some((_guard, protected)) = cleanup {
+        clean_account_cache(&state, &existing.id, protected).await
+    } else {
+        Ok(())
+    };
 
     // 重启该账号的后台长连接，使新服务器或新凭据立即生效
     state.idle_manager.stop_for_account(&existing.id);
     state
         .idle_manager
         .start_for_account(app, existing.id.clone());
+    cleaned.map_err(|err| format!("账号配置已更新，但{err}"))?;
 
     state
         .db
@@ -561,6 +559,8 @@ pub async fn delete_account(
         .map_err(|_| "非法的账号 ID 格式".to_string())?;
     let safe_id = parsed_uuid.to_string();
 
+    let _guard = DRAFT_FILES.write().await;
+    let protected = draft_file_keys(&state, Some(&safe_id))?;
     state.idle_manager.stop_for_account(&safe_id);
     let deleted = state
         .db
@@ -575,28 +575,8 @@ pub async fn delete_account(
         cleanup_errors.push(format!("清理系统凭据失败: {e:#}"));
     }
 
-    let account_cache = state.cache_dir.join(&safe_id);
-    if account_cache.exists() {
-        if is_symlink_or_reparse_point(&account_cache) {
-            if std::fs::remove_file(&account_cache).is_err() {
-                let _ = std::fs::remove_dir(&account_cache);
-            }
-        } else if let (Ok(base_canon), Ok(target_canon)) = (
-            std::fs::canonicalize(&state.cache_dir),
-            std::fs::canonicalize(&account_cache),
-        ) {
-            if target_canon.starts_with(&base_canon) && target_canon != base_canon {
-                let dir_to_clean = target_canon.clone();
-                let _ = tokio::task::spawn_blocking(move || {
-                    remove_dir_contents_best_effort(&dir_to_clean);
-                    let _ = std::fs::remove_dir(&dir_to_clean);
-                })
-                .await;
-                if target_canon.exists() {
-                    cleanup_errors.push("清理本地缓存未完全完成（部分文件可能被占用）".to_string());
-                }
-            }
-        }
+    if let Err(err) = clean_account_cache(&state, &safe_id, protected).await {
+        cleanup_errors.push(err);
     }
 
     if !cleanup_errors.is_empty() {
@@ -971,7 +951,20 @@ pub async fn get_message_detail(
 
     // 仅在首次拉取正文时写入缓存与附件记录，避免重复打开导致附件 ID 变更失效；
     // 已缓存邮件仅刷新 snippet（兼容摘要提取优化）
-    if !was_body_fetched || downloaded_now {
+    // 旧版附件使用带编号的文件名。首次重开刷新路径，之后保持附件 ID 稳定。
+    let paths_changed = if was_body_fetched && !downloaded_now {
+        let stored = state
+            .db
+            .list_attachments(message_id)
+            .map_err(|e| format!("查询附件列表失败: {e}"))?;
+        stored.iter().map(|a| a.saved_path.as_deref()).ne(parsed
+            .attachments
+            .iter()
+            .map(|a| Some(a.saved_path.as_str())))
+    } else {
+        false
+    };
+    if !was_body_fetched || downloaded_now || paths_changed {
         state
             .db
             .update_message_body_cache(
@@ -1177,6 +1170,26 @@ pub async fn send_email(
     Ok("邮件已成功发送".to_string())
 }
 
+// 同一个源目录的移动、删除和同步串行执行。等待锁期间，另一请求可能已处理该邮件。
+async fn lock_move_source(
+    state: &AppState,
+    folder: i64,
+    items: &[(i64, u32)],
+) -> Result<tokio::sync::OwnedMutexGuard<()>, String> {
+    let guard = imap::folder_sync_lock(folder).lock_owned().await;
+    for &(id, uid) in items {
+        if state
+            .db
+            .get_message_id_by_uid(folder, uid)
+            .map_err(|e| e.to_string())?
+            != Some(id)
+        {
+            return Err("源邮件已变更，请刷新列表后重试".into());
+        }
+    }
+    Ok(guard)
+}
+
 #[tauri::command]
 pub async fn delete_message(
     state: State<'_, AppState>,
@@ -1190,6 +1203,7 @@ pub async fn delete_message(
         .ok_or_else(|| "邮件不存在".to_string())?;
 
     let (account_id, folder_id, uid) = (meta.0, meta.1, meta.2);
+    let _guard = lock_move_source(&state, folder_id, &[(message_id, uid)]).await?;
     let account = state
         .db
         .get_account(&account_id)
@@ -1225,7 +1239,10 @@ pub async fn delete_message(
     .await
     .map_err(|e| format!("{e:#}"))?;
 
-    let _ = state.db.delete_message_local(message_id);
+    state
+        .db
+        .delete_message_local(message_id)
+        .map_err(|e| format!("服务器已完成操作，但更新本地索引失败，请同步后核对: {e}"))?;
     Ok(())
 }
 
@@ -1246,6 +1263,7 @@ pub async fn move_message(
         return Ok(());
     }
 
+    let _guard = lock_move_source(&state, folder_id, &[(message_id, uid)]).await?;
     let account = state
         .db
         .get_account(&account_id)
@@ -1284,7 +1302,10 @@ pub async fn move_message(
     .await
     .map_err(|e| format!("移动邮件失败: {e:#}"))?;
 
-    let _ = state.db.delete_message_local(message_id);
+    state
+        .db
+        .delete_message_local(message_id)
+        .map_err(|e| format!("服务器已完成操作，但更新本地索引失败，请同步后核对: {e}"))?;
     Ok(())
 }
 
@@ -1561,6 +1582,7 @@ pub async fn batch_delete_messages(
     let mut deleted_count = 0usize;
 
     for ((aid, fid), items) in grouped {
+        let _guard = lock_move_source(&state, fid, &items).await?;
         let account = state
             .db
             .get_account(&aid)
@@ -1579,30 +1601,37 @@ pub async fn batch_delete_messages(
         let cred = oauth::resolve_credential(&state.db, &account, &proxy_cfg)
             .await
             .map_err(|e| format!("{e:#}"))?;
-        let uids: Vec<u32> = items.iter().map(|(_, u)| *u).collect();
+        // 每批确认后即提交对应的本地变更，后续批次失败仍能准确报告进度。
+        for items in items.chunks(100) {
+            let group_ids: Vec<i64> = items.iter().map(|(mid, _)| *mid).collect();
+            let uids: Vec<u32> = items.iter().map(|(_, u)| *u).collect();
 
-        if let Err(e) = imap::delete_remote_messages_batch(
-            &account,
-            &cred,
-            Some(&proxy_cfg),
-            &folder.remote_name,
-            folder.uid_validity,
-            &uids,
-            trash_folder.as_deref(),
-            allow_perm,
-        )
-        .await
-        {
-            if deleted_count > 0 {
-                return Err(format!("已成功删除 {deleted_count} 封，但其余文件夹失败: {e:#}"));
+            if let Err(e) = imap::delete_remote_messages_batch(
+                &account,
+                &cred,
+                Some(&proxy_cfg),
+                &folder.remote_name,
+                folder.uid_validity,
+                &uids,
+                trash_folder.as_deref(),
+                allow_perm,
+            )
+            .await
+            {
+                if deleted_count > 0 {
+                    return Err(format!(
+                        "已成功删除 {deleted_count} 封，但后续操作失败: {e:#}"
+                    ));
+                }
+                return Err(format!("{e:#}"));
             }
-            return Err(format!("{e:#}"));
-        }
 
-        // 每组远端确认成功后立即落库删除本地记录，避免后续分组失败造成状态脱节
-        let group_ids: Vec<i64> = items.into_iter().map(|(mid, _)| mid).collect();
-        let _ = state.db.delete_messages_local(&group_ids);
-        deleted_count += group_ids.len();
+            state
+                .db
+                .delete_messages_local(&group_ids)
+                .map_err(|e| format!("服务器已完成操作，但更新本地索引失败，请同步后核对: {e}"))?;
+            deleted_count += group_ids.len();
+        }
     }
 
     Ok(deleted_count)
@@ -1642,6 +1671,7 @@ pub async fn batch_move_messages(
     let proxy_cfg = proxy::load_proxy_config(&state.db);
     let mut moved_count = 0usize;
     for ((aid, fid), items) in grouped {
+        let _guard = lock_move_source(&state, fid, &items).await?;
         let account = state
             .db
             .get_account(&aid)
@@ -1655,34 +1685,41 @@ pub async fn batch_move_messages(
         let cred = oauth::resolve_credential(&state.db, &account, &proxy_cfg)
             .await
             .map_err(|e| format!("{e:#}"))?;
-        let uids: Vec<u32> = items.iter().map(|(_, u)| *u).collect();
+        // 每批确认后即提交对应的本地变更，后续批次失败仍能准确报告进度。
+        for items in items.chunks(100) {
+            let group_ids: Vec<i64> = items.iter().map(|(mid, _)| *mid).collect();
+            let uids: Vec<u32> = items.iter().map(|(_, u)| *u).collect();
 
-        let group_ids: Vec<i64> = items.iter().map(|(mid, _)| *mid).collect();
-        let rfc_ids = state
-            .db
-            .get_messages_rfc_ids(&group_ids)
-            .unwrap_or_default();
-        if let Err(e) = imap::move_remote_messages_batch(
-            &account,
-            &cred,
-            Some(&proxy_cfg),
-            &from_folder.remote_name,
-            from_folder.uid_validity,
-            &to_folder.remote_name,
-            &uids,
-            Some(&rfc_ids),
-        )
-        .await
-        {
-            if moved_count > 0 {
-                return Err(format!("已成功移动 {moved_count} 封，但其余文件夹失败: {e:#}"));
+            let rfc_ids = state
+                .db
+                .get_messages_rfc_ids(&group_ids)
+                .map_err(|e| format!("查询邮件标识失败: {e}"))?;
+            if let Err(e) = imap::move_remote_messages_batch(
+                &account,
+                &cred,
+                Some(&proxy_cfg),
+                &from_folder.remote_name,
+                from_folder.uid_validity,
+                &to_folder.remote_name,
+                &uids,
+                Some(&rfc_ids),
+            )
+            .await
+            {
+                if moved_count > 0 {
+                    return Err(format!(
+                        "已成功移动 {moved_count} 封，但后续操作失败: {e:#}"
+                    ));
+                }
+                return Err(format!("批量移动邮件失败: {e:#}"));
             }
-            return Err(format!("批量移动邮件失败: {e:#}"));
-        }
 
-        let group_ids: Vec<i64> = items.into_iter().map(|(mid, _)| mid).collect();
-        let _ = state.db.delete_messages_local(&group_ids);
-        moved_count += group_ids.len();
+            state
+                .db
+                .delete_messages_local(&group_ids)
+                .map_err(|e| format!("服务器已完成操作，但更新本地索引失败，请同步后核对: {e}"))?;
+            moved_count += group_ids.len();
+        }
     }
 
     Ok(moved_count)
@@ -1690,6 +1727,14 @@ pub async fn batch_move_messages(
 
 #[tauri::command]
 pub fn save_draft(state: State<'_, AppState>, input: SaveDraftInput) -> Result<LocalDraft, String> {
+    let _guard = DRAFT_FILES
+        .try_read()
+        .map_err(|_| "缓存正在清理，请稍后重新保存草稿".to_string())?;
+    for path in input.attachments.iter().map(std::path::Path::new) {
+        if path.starts_with(&state.cache_dir) && !path.is_file() {
+            return Err("转发附件已不可用，请重新打开原邮件或移除失效附件后再保存".into());
+        }
+    }
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs() as i64)
@@ -1750,6 +1795,7 @@ pub struct CacheStats {
     pub file_count: u64,
     pub remaining_bytes: u64,
     pub remaining_file_count: u64,
+    pub protected_file_count: u64,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -1881,9 +1927,59 @@ pub fn get_cache_stats(state: State<'_, AppState>) -> Result<CacheStats, String>
         file_count,
         remaining_bytes: total_bytes,
         remaining_file_count: file_count,
+        protected_file_count: 0,
     })
 }
 
+fn draft_file_keys(state: &AppState, exclude: Option<&str>) -> Result<HashSet<String>, String> {
+    let drafts = state
+        .db
+        .list_drafts()
+        .map_err(|e| format!("无法读取草稿引用，已停止清理: {e}"))?;
+    Ok(drafts
+        .into_iter()
+        .filter(|d| Some(d.account_id.as_str()) != exclude)
+        .flat_map(|d| d.attachments)
+        .map(PathBuf::from)
+        .filter(|p| p.starts_with(&state.cache_dir))
+        .map(|p| normalize_path_key(&p))
+        .collect())
+}
+
+async fn clean_account_cache(
+    state: &AppState,
+    account_id: &str,
+    protected: HashSet<String>,
+) -> Result<(), String> {
+    let id = Uuid::parse_str(account_id).map_err(|_| "无效的账号缓存目录".to_string())?;
+    let dir = state.cache_dir.join(id.to_string());
+    if !dir.exists() {
+        return Ok(());
+    }
+    let root = std::fs::canonicalize(&state.cache_dir).map_err(|e| e.to_string())?;
+    tokio::task::spawn_blocking(move || {
+        if is_symlink_or_reparse_point(&dir) {
+            return std::fs::remove_file(&dir)
+                .or_else(|_| std::fs::remove_dir(&dir))
+                .map_err(|e| format!("无法移除缓存目录链接: {e}"));
+        }
+        let target = std::fs::canonicalize(&dir).map_err(|e| e.to_string())?;
+        if target.parent() != Some(root.as_path()) {
+            return Err("账号缓存路径无效".to_string());
+        }
+        let retained = remove_dir_contents_preserving(&target, &protected);
+        if retained == 0 {
+            std::fs::remove_dir(&target).map_err(|e| format!("账号缓存清理未完成: {e}"))?;
+        } else if dir_stats_recursive(&target).1 > retained {
+            return Err("部分非草稿缓存文件未能删除，请检查文件占用或权限".to_string());
+        }
+        Ok(())
+    })
+    .await
+    .map_err(|e| format!("清理账号缓存任务异常: {e}"))?
+}
+
+#[cfg(test)]
 fn remove_dir_contents_best_effort(dir: &std::path::Path) {
     remove_dir_contents_preserving(dir, &std::collections::HashSet::new());
 }
@@ -1903,12 +1999,13 @@ fn normalize_path_key(path: &std::path::Path) -> String {
 fn remove_dir_contents_preserving(
     dir: &std::path::Path,
     protected_files: &std::collections::HashSet<String>,
-) {
+) -> u64 {
+    let mut retained = 0;
     if is_symlink_or_reparse_point(dir) {
-        return;
+        return 0;
     }
     let Ok(entries) = std::fs::read_dir(dir) else {
-        return;
+        return 0;
     };
     for entry in entries.flatten() {
         let p = entry.path();
@@ -1923,38 +2020,31 @@ fn remove_dir_contents_preserving(
             continue;
         };
         if ft.is_dir() {
-            remove_dir_contents_preserving(&p, protected_files);
+            retained += remove_dir_contents_preserving(&p, protected_files);
             let _ = std::fs::remove_dir(&p);
         } else {
             if !protected_files.is_empty() && protected_files.contains(&normalize_path_key(&p)) {
+                retained += 1;
                 continue;
             }
             let _ = std::fs::remove_file(&p);
         }
     }
+    retained
 }
 
 #[tauri::command]
 pub async fn clear_local_cache(state: State<'_, AppState>) -> Result<CacheStats, String> {
-    let before = dir_stats_recursive(&state.cache_dir);
-    // 收集本地草稿正在引用的附件文件，清理缓存时予以保留，避免已保存转发草稿丢失原附件
-    let protected_files: std::collections::HashSet<String> = state
-        .db
-        .list_drafts()
-        .unwrap_or_default()
-        .into_iter()
-        .flat_map(|d| d.attachments.into_iter())
-        .map(|p| normalize_path_key(std::path::Path::new(&p)))
-        .collect();
-    if state.cache_dir.exists() {
-        let cache_dir = state.cache_dir.clone();
-        tokio::task::spawn_blocking(move || {
-            remove_dir_contents_preserving(&cache_dir, &protected_files)
-        })
-        .await
-        .map_err(|e| format!("清理缓存目录异常: {e}"))?;
-    }
-    let after = dir_stats_recursive(&state.cache_dir);
+    let _guard = DRAFT_FILES.write().await;
+    let protected_files = draft_file_keys(&state, None)?;
+    let cache_dir = state.cache_dir.clone();
+    let (before, after, protected_file_count) = tokio::task::spawn_blocking(move || {
+        let before = dir_stats_recursive(&cache_dir);
+        let retained = remove_dir_contents_preserving(&cache_dir, &protected_files);
+        (before, dir_stats_recursive(&cache_dir), retained)
+    })
+    .await
+    .map_err(|e| format!("清理缓存任务异常: {e}"))?;
     state
         .db
         .clear_body_cache_records()
@@ -1964,6 +2054,7 @@ pub async fn clear_local_cache(state: State<'_, AppState>) -> Result<CacheStats,
         file_count: before.1.saturating_sub(after.1),
         remaining_bytes: after.0,
         remaining_file_count: after.1,
+        protected_file_count,
     })
 }
 
@@ -2296,24 +2387,114 @@ pub async fn import_config_bundle(
     })
 }
 
-#[tauri::command]
-pub async fn write_text_file(path: String, content: String) -> Result<(), String> {
-    tokio::fs::write(&path, content.as_bytes())
-        .await
-        .map_err(|e| format!("写入文件失败: {e}"))
+const MAX_BACKUP_BYTES: usize = 10 * 1024 * 1024;
+
+fn check_backup_json(content: &str) -> Result<bool, String> {
+    if content.len() > MAX_BACKUP_BYTES {
+        return Err("备份文件过大（超过 10 MB）".into());
+    }
+    let data: serde_json::Value =
+        serde_json::from_str(content).map_err(|_| "备份不是有效的 JSON 文件".to_string())?;
+    let encrypted = data["format"] == "hubmail-backup-encrypted";
+    if encrypted {
+        if !["salt", "iv", "ciphertext"]
+            .iter()
+            .all(|key| data[*key].as_str().is_some_and(|v| !v.is_empty()))
+        {
+            return Err("加密备份缺少必要字段".into());
+        }
+    } else if !data["accounts"].is_array() {
+        return Err("请选择聚邮导出的配置备份".into());
+    }
+    Ok(encrypted)
+}
+
+// 选择与读写在同一原生命令内完成，不从 WebView 接收文件路径。
+async fn pick_backup(
+    window: tauri::WebviewWindow,
+    save_name: Option<String>,
+) -> Result<Option<PathBuf>, String> {
+    tokio::task::spawn_blocking(move || {
+        let dialog = window
+            .dialog()
+            .file()
+            .set_parent(&window)
+            .add_filter("JSON 备份文件", &["json"]);
+        let picked = match save_name {
+            Some(name) => dialog.set_file_name(name).blocking_save_file(),
+            None => dialog.blocking_pick_file(),
+        };
+        let Some(file) = picked else { return Ok(None) };
+        let path = file.into_path().map_err(|_| "请选择本地文件".to_string())?;
+        if !path
+            .extension()
+            .is_some_and(|e| e.eq_ignore_ascii_case("json"))
+            || is_symlink_or_reparse_point(&path)
+        {
+            return Err("请选择普通的 .json 备份文件".into());
+        }
+        Ok(Some(path))
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
-pub async fn read_text_file(path: String) -> Result<String, String> {
-    let meta = tokio::fs::metadata(&path)
-        .await
-        .map_err(|e| format!("读取文件信息失败: {e}"))?;
-    if meta.len() > 10 * 1024 * 1024 {
-        return Err("备份文件过大（超过 10 MB），请确认选择了正确的配置文件".to_string());
+pub async fn write_backup_file(
+    window: tauri::WebviewWindow,
+    date: String,
+    content: String,
+) -> Result<Option<String>, String> {
+    if date.len() != 8 || !date.bytes().all(|c| c.is_ascii_digit()) {
+        return Err("备份日期格式无效".into());
     }
-    tokio::fs::read_to_string(&path)
+    let suffix = if check_backup_json(&content)? {
+        ".encrypted"
+    } else {
+        ""
+    };
+    let name = format!("hubmail-backup-{date}{suffix}.json");
+    let Some(path) = pick_backup(window, Some(name)).await? else {
+        return Ok(None);
+    };
+    let tmp = path.with_file_name(format!(".{}.tmp", Uuid::new_v4()));
+    use tokio::io::AsyncWriteExt;
+    let mut file = tokio::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&tmp)
         .await
-        .map_err(|e| format!("读取文件内容失败: {e}"))
+        .map_err(|e| format!("无法创建临时备份: {e}"))?;
+    let result = async {
+        file.write_all(content.as_bytes()).await?;
+        file.sync_all().await?;
+        drop(file);
+        tokio::fs::rename(&tmp, &path).await
+    }
+    .await;
+    if let Err(err) = result {
+        let _ = tokio::fs::remove_file(&tmp).await;
+        return Err(format!("备份写入失败: {err}"));
+    }
+    Ok(Some(path.to_string_lossy().into_owned()))
+}
+
+#[tauri::command]
+pub async fn read_backup_file(window: tauri::WebviewWindow) -> Result<Option<String>, String> {
+    use tokio::io::AsyncReadExt;
+    let Some(path) = pick_backup(window, None).await? else {
+        return Ok(None);
+    };
+    let file = tokio::fs::File::open(path)
+        .await
+        .map_err(|e| format!("打开备份失败: {e}"))?;
+    let mut content = String::new();
+    file.take(MAX_BACKUP_BYTES as u64 + 1)
+        .read_to_string(&mut content)
+        .await
+        .map_err(|e| format!("读取备份失败: {e}"))?;
+    check_backup_json(&content)?;
+    Ok(Some(content))
 }
 
 #[cfg(test)]
@@ -2366,6 +2547,18 @@ mod tests {
         assert_eq!(std::fs::read(&outside_file).unwrap(), b"important");
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn only_supported_backup_documents_are_accepted() {
+        assert!(check_backup_json(r#"{"version":"0.3.7","accounts":[]}"#).is_ok());
+        assert!(check_backup_json(r#"{"format":"hubmail-backup-encrypted"}"#).is_err());
+        assert!(check_backup_json(
+            r#"{"format":"hubmail-backup-encrypted","salt":"a","iv":"b","ciphertext":"c"}"#
+        )
+        .unwrap());
+        assert!(check_backup_json(r#"{"other":42}"#).is_err());
+        assert!(check_backup_json(&" ".repeat(MAX_BACKUP_BYTES + 1)).is_err());
     }
 
     #[test]

@@ -1,5 +1,4 @@
 import { useEffect, useRef, useState } from "react";
-import { open as openFileDialog, save as saveFileDialog } from "@tauri-apps/plugin-dialog";
 import {
   Bell,
   Download,
@@ -24,10 +23,10 @@ import {
   getNetworkOAuthSettings,
   importConfigBundle,
   listAccounts,
-  readTextFile,
+  readBackupFile,
   saveAppPreferences,
   saveNetworkOAuthSettings,
-  writeTextFile,
+  writeBackupFile,
   type Account,
   type CacheStats,
   type ExportedConfigBundle,
@@ -97,11 +96,13 @@ export default function SettingsModal({
   const [exportingBackup, setExportingBackup] = useState(false);
   const [importingBackup, setImportingBackup] = useState(false);
   const [saving, setSaving] = useState(false);
+  const [notice, setNotice] = useState<string | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const modalRef = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
     if (!open) return;
+    setNotice(null);
     setErrorMsg(null);
     setRemoteImagesDraft(autoLoadRemoteImages);
     setSoundDraft(notifySoundEnabled);
@@ -111,7 +112,10 @@ export default function SettingsModal({
     void getNetworkOAuthSettings()
       .then((s) => {
         setProxyEnabled(s.proxy.enabled);
-        setProxyUrl(s.proxy.url || "http://127.0.0.1:7890");
+        setProxyUrl(s.proxy.enabled ? s.proxy.url : s.proxy.url || "http://127.0.0.1:7890");
+        if (s.proxy.enabled && !s.proxy.url) {
+          setErrorMsg("已启用的代理地址无效，请重新填写不含认证信息的地址或关闭代理。");
+        }
         setMsClientId(s.oauth.microsoftClientId);
         setGoogleClientId(s.oauth.googleClientId);
         setGoogleClientSecret(s.oauth.googleClientSecret);
@@ -175,6 +179,7 @@ export default function SettingsModal({
   if (!open) return null;
 
   const handleExportConfig = async () => {
+    setNotice(null);
     setErrorMsg(null);
     const pwd = backupPassword.trim();
     if (!pwd) {
@@ -184,15 +189,6 @@ export default function SettingsModal({
       if (!okPlain) return;
     }
     const today = new Date().toISOString().slice(0, 10).replace(/-/g, "");
-    const defaultName = pwd
-      ? `hubmail-backup-${today}.encrypted.json`
-      : `hubmail-backup-${today}.json`;
-    const dest = await saveFileDialog({
-      defaultPath: defaultName,
-      filters: [{ name: "JSON 备份文件", extensions: ["json"] }],
-    });
-    if (!dest) return;
-
     setExportingBackup(true);
     try {
       const bundle = await exportConfigBundle();
@@ -212,16 +208,17 @@ export default function SettingsModal({
       const output = pwd
         ? await encryptBackupText(plainJson, pwd)
         : plainJson;
-      await writeTextFile(dest, output);
+      const dest = await writeBackupFile(today, output);
+      if (!dest) return;
       const missing = bundle.missingCredentialEmails ?? [];
       if (missing.length > 0) {
         const warnText = `备份已保存至 ${dest}，但以下 ${missing.length} 个账号未能读取到系统凭据（换机导入后需重新填写授权码或重新授权）：\n${missing.join("、")}`;
         setErrorMsg(warnText);
-        onSaved(
+        setNotice(
           `已导出 ${bundle.accounts.length} 个账号（注意：${missing.length} 个账号缺少凭据）`
         );
       } else {
-        onSaved(
+        setNotice(
           pwd
             ? `已加密导出 ${bundle.accounts.length} 个账号及全部配置至 ${dest}`
             : `已导出 ${bundle.accounts.length} 个账号及全部配置至 ${dest}`
@@ -235,16 +232,12 @@ export default function SettingsModal({
   };
 
   const handleImportConfig = async () => {
+    setNotice(null);
     setErrorMsg(null);
-    const selected = await openFileDialog({
-      multiple: false,
-      filters: [{ name: "JSON 备份文件", extensions: ["json"] }],
-    });
-    if (!selected || Array.isArray(selected)) return;
-
     setImportingBackup(true);
     try {
-      const rawText = await readTextFile(selected);
+      const rawText = await readBackupFile();
+      if (rawText === null) return;
       const parsedUnknown: unknown = JSON.parse(rawText);
       let plainJson = rawText;
 
@@ -317,7 +310,7 @@ export default function SettingsModal({
           `以下 ${reauthList.length} 个已导入账号缺少凭据，请在左侧点击编辑账号补充授权码或重新授权：${reauthList.join("、")}`
         );
       }
-      onSaved(
+      setNotice(
         `导入完成：新增 ${summary.importedCount} 个账号${summary.skippedCount > 0 ? `，跳过已存在/无效 ${summary.skippedCount} 个` : ""}${reauthList.length > 0 ? `（其中 ${reauthList.length} 个需重新授权）` : ""}`
       );
     } catch (err) {
@@ -330,12 +323,13 @@ export default function SettingsModal({
   const handleClearCache = async () => {
     if (
       !window.confirm(
-        "确定清理所有已缓存的邮件正文和附件文件吗？（账号、文件夹与邮件列表将完整保留，重开邮件时按需重新加载）"
+        "确定清理本地缓存的邮件正文和附件吗？草稿引用的附件、账号、文件夹和邮件列表会保留。重开邮件时会按需加载。"
       )
     ) {
       return;
     }
     setClearingCache(true);
+    setNotice(null);
     setErrorMsg(null);
     try {
       const res = await clearLocalCache();
@@ -347,14 +341,14 @@ export default function SettingsModal({
         remainingBytes: remBytes,
         remainingFileCount: remFiles,
       });
-      if (remFiles > 0) {
-        setErrorMsg(
-          `已清理 ${res.fileCount} 个文件（释放 ${formatCacheSize(res.totalBytes)}），但仍有 ${remFiles} 个文件（${formatCacheSize(remBytes)}）被系统或其他程序占用未能删除，请关闭已打开的附件后重试。`
-        );
+      const protectedCount = res.protectedFileCount ?? 0;
+      const failed = remFiles - protectedCount;
+      const summary = "已清理 " + res.fileCount + " 个缓存文件，释放 " + formatCacheSize(res.totalBytes);
+      const retained = protectedCount ? "。已为草稿保留 " + protectedCount + " 个附件" : "";
+      if (failed > 0) {
+        setErrorMsg(summary + retained + "。另有 " + failed + " 个文件未能删除，请检查占用或权限后重试。");
       } else {
-        onSaved(
-          `已清理 ${res.fileCount} 个缓存文件，释放 ${formatCacheSize(res.totalBytes)}`
-        );
+        setNotice(summary + retained);
       }
     } catch (err) {
       setErrorMsg(`清理缓存失败：${String(err)}`);
@@ -365,6 +359,7 @@ export default function SettingsModal({
 
   const handleSave = async (e: React.FormEvent) => {
     e.preventDefault();
+    setNotice(null);
     setErrorMsg(null);
     const trimmedProxyUrl = proxyUrl.trim();
     if (proxyEnabled && !trimmedProxyUrl) {
@@ -413,7 +408,7 @@ export default function SettingsModal({
     >
       <form
         onSubmit={handleSave}
-        className="w-full max-w-lg rounded-xl border border-slate-200 bg-white shadow-xl"
+        className="flex max-h-[calc(100vh-2rem)] w-full max-w-lg flex-col rounded-xl border border-slate-200 bg-white shadow-xl"
       >
         <div className="flex items-center justify-between border-b border-slate-100 px-5 py-4">
           <h2
@@ -433,7 +428,7 @@ export default function SettingsModal({
           </button>
         </div>
 
-        <div className="max-h-[70vh] space-y-5 overflow-y-auto px-5 py-4">
+        <div className="max-h-[70vh] min-h-0 space-y-5 overflow-y-auto px-5 py-4">
           {/* 阅读隐私设置 */}
           <section className="space-y-2 rounded-lg border border-slate-200 bg-slate-50/70 p-3.5">
             <div className="flex items-center justify-between">
@@ -717,16 +712,21 @@ export default function SettingsModal({
               />
             </div>
           </section>
-
-          {errorMsg && (
-            <div
-              role="alert"
-              className="rounded-lg border border-rose-200 bg-rose-50 px-3 py-2 text-xs text-rose-700"
-            >
-              {errorMsg}
-            </div>
-          )}
         </div>
+
+        {(notice || errorMsg) && (
+          <div
+            role={errorMsg ? "alert" : "status"}
+            className={`mx-5 mb-3 max-h-24 shrink-0 overflow-y-auto break-words rounded-lg border px-3 py-2 text-xs ${
+              errorMsg
+                ? "border-rose-200 bg-rose-50 text-rose-700"
+                : "border-blue-200 bg-blue-50 text-blue-800"
+            }`}
+          >
+            {notice && <p>{notice}</p>}
+            {errorMsg && <p>{errorMsg}</p>}
+          </div>
+        )}
 
         <div className="flex items-center justify-end gap-2 border-t border-slate-100 px-5 py-3.5">
           <button

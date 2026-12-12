@@ -10,6 +10,38 @@ use std::time::Duration;
 use tokio::fs;
 use tokio::net::TcpListener;
 
+fn attachment_name(path: &Path) -> &str {
+    let name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("attachment");
+    let mut folders = path
+        .ancestors()
+        .skip(1)
+        .map(|p| p.file_name().and_then(|n| n.to_str()).unwrap_or_default());
+    // 兼容旧版 cache/<账号>/<目录>/<代次>/<UID>_attachments/<序号>_<文件名>。
+    if folders
+        .next()
+        .and_then(|s| s.strip_suffix("_attachments"))
+        .and_then(|n| n.parse::<u32>().ok())
+        .is_some()
+        && folders.next().and_then(|n| n.parse::<u32>().ok()).is_some()
+        && folders.next().and_then(|n| n.parse::<i64>().ok()).is_some()
+        && folders
+            .next()
+            .and_then(|n| uuid::Uuid::parse_str(n).ok())
+            .is_some()
+        && folders.next() == Some("cache")
+    {
+        if let Some((part, original)) = name.split_once('_') {
+            if part.parse::<u32>().is_ok_and(|n| n > 0) && !original.is_empty() {
+                return original;
+            }
+        }
+    }
+    name
+}
+
 #[derive(Debug, Clone)]
 pub struct OutgoingEmail {
     pub to: Vec<String>,
@@ -123,11 +155,7 @@ pub async fn send_email(
         let mut mixed = MultiPart::mixed().multipart(body_part);
         for raw_path in &mail.attachment_paths {
             let path = Path::new(raw_path);
-            let filename = path
-                .file_name()
-                .and_then(|n| n.to_str())
-                .unwrap_or("attachment")
-                .to_string();
+            let filename = attachment_name(path).to_owned();
             let bytes = fs::read(path)
                 .await
                 .with_context(|| format!("读取附件失败: {raw_path}"))?;

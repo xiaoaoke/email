@@ -1,0 +1,7 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "mail-popup",
+  "description": "新邮件通知仅监听事件和隐藏自身",
+  "windows": ["mail-popup"],
+  "permissions": ["core:event:allow-listen", "core:event:allow-unlisten", "core:window:allow-hide"]
+}

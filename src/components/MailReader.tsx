@@ -1,5 +1,4 @@
 import { useEffect, useMemo, useRef, useState } from "react";
-import { save as saveFileDialog } from "@tauri-apps/plugin-dialog";
 import { openUrl } from "@tauri-apps/plugin-opener";
 import { formatDateTime, sanitizeMailHtml } from "../utils/mailHtml";
 import {
@@ -23,7 +22,6 @@ import {
 import {
   openAttachment,
   saveAttachmentAs,
-  type AttachmentRecord,
   type Folder,
   type MessageDetail,
   type ThreadItem,
@@ -110,25 +108,6 @@ export default function MailReader({
     if (!detail?.textHtml) return null;
     return sanitizeMailHtml(detail.textHtml, effectiveAllowRemote);
   }, [detail?.id, detail?.textHtml, effectiveAllowRemote]);
-
-  const handleOpenAttachment = async (att: AttachmentRecord) => {
-    try {
-      await openAttachment(att.id);
-    } catch (err) {
-      onNotify(`打开附件失败：${String(err)}`);
-    }
-  };
-
-  const handleSaveAttachment = async (att: AttachmentRecord) => {
-    try {
-      const dest = await saveFileDialog({ defaultPath: att.filename });
-      if (!dest) return;
-      await saveAttachmentAs(att.id, dest);
-      onNotify(`附件已保存到：${dest}`);
-    } catch (err) {
-      onNotify(`保存附件失败：${String(err)}`);
-    }
-  };
 
   if (loading) {
     return (
@@ -386,7 +365,7 @@ export default function MailReader({
               >
                 <button
                   type="button"
-                  onClick={() => void handleOpenAttachment(att)}
+                  onClick={() => void openAttachment(att.id, onNotify)}
                   title="点击使用系统默认程序打开"
                   className="inline-flex cursor-pointer items-center gap-1.5 px-2.5 py-1.5 transition hover:bg-slate-100"
                 >
@@ -400,7 +379,7 @@ export default function MailReader({
                 </button>
                 <button
                   type="button"
-                  onClick={() => void handleSaveAttachment(att)}
+                  onClick={() => void saveAttachmentAs(att, onNotify)}
                   aria-label={`另存附件 ${att.filename}`}
                   title="另存为"
                   className="cursor-pointer border-l border-slate-200 px-2 py-1.5 text-slate-500 transition hover:bg-blue-50 hover:text-blue-600"

@@ -82,27 +82,44 @@ pub fn load_proxy_config(db: &Database) -> ProxyConfig {
         .ok()
         .flatten()
         .unwrap_or_default();
-    ProxyConfig { enabled, url }
+    let mut cfg = ProxyConfig { enabled, url };
+    // 历史配置即使尚未重新保存，也不能把认证字段交给界面或导出文件。
+    if validate_proxy_config(&cfg).is_err() {
+        cfg.url.clear();
+    }
+    cfg
+}
+
+/// 启动时清理旧版保存的敏感地址，不静默关闭用户启用的代理。
+pub fn clean_legacy_proxy(db: &Database) -> Result<()> {
+    if let Some(url) = db.get_setting("proxy_url")? {
+        let cfg = ProxyConfig {
+            enabled: false,
+            url,
+        };
+        if validate_proxy_config(&cfg).is_err() {
+            db.set_setting("proxy_url", "")?;
+        }
+    }
+    Ok(())
 }
 
 /// 校验代理配置：开启代理时必须填写有效的 http / https / socks5 / socks5h 地址与端口
 pub fn validate_proxy_config(cfg: &ProxyConfig) -> Result<()> {
-    if !cfg.enabled {
+    let raw = cfg.url.trim();
+    if !cfg.enabled && raw.is_empty() {
         return Ok(());
     }
-    let raw = cfg.url.trim();
     if raw.is_empty() {
         return Err(anyhow!(
             "已启用本地代理，但代理地址为空（请填写如 http://127.0.0.1:7890 或 socks5://127.0.0.1:7891，或关闭代理开关）"
         ));
     }
-    let parsed = Url::parse(raw).with_context(|| {
-        format!("代理地址格式错误（示例：http://127.0.0.1:7890 或 socks5://127.0.0.1:7891）: {raw}")
-    })?;
+    let parsed = Url::parse(raw).context("代理地址格式错误（示例：http://127.0.0.1:7890）")?;
     let scheme = parsed.scheme().to_ascii_lowercase();
     if !matches!(scheme.as_str(), "http" | "https" | "socks5" | "socks5h") {
         return Err(anyhow!(
-            "不支持的代理协议: {scheme}（仅支持 http://、https://、socks5:// 或 socks5h://）"
+            "不支持的代理协议（仅支持 http://、https://、socks5:// 或 socks5h://）"
         ));
     }
     if !parsed.username().is_empty() || parsed.password().is_some() {
@@ -110,11 +127,17 @@ pub fn validate_proxy_config(cfg: &ProxyConfig) -> Result<()> {
             "出于安全考虑，不允许在代理地址中填写用户名或密码（仅支持无认证本地代理，如 http://127.0.0.1:7890）"
         ));
     }
+    if parsed.query().is_some() || parsed.fragment().is_some() || !matches!(parsed.path(), "" | "/")
+    {
+        return Err(anyhow!(
+            "代理地址只需填写协议、主机名和端口，请移除路径和参数"
+        ));
+    }
     if parsed.host_str().is_none() {
-        return Err(anyhow!("代理地址缺少主机名: {raw}"));
+        return Err(anyhow!("代理地址缺少主机名"));
     }
     if parsed.port_or_known_default().is_none() {
-        return Err(anyhow!("代理地址缺少端口号: {raw}"));
+        return Err(anyhow!("代理地址缺少端口号"));
     }
     Ok(())
 }
@@ -289,6 +312,25 @@ pub async fn connect_tcp(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn disabled_proxy_does_not_persist_or_export_credentials() {
+        let db = Database::open(std::path::Path::new(":memory:")).unwrap();
+        for url in [
+            "http://a:test@127.0.0.1:7890",
+            "http://127.0.0.1:7890/?token=test",
+        ] {
+            let cfg = ProxyConfig {
+                enabled: false,
+                url: url.into(),
+            };
+            assert!(save_proxy_config(&db, &cfg).is_err());
+            db.set_setting("proxy_url", url).unwrap();
+            assert!(load_proxy_config(&db).url.is_empty());
+            clean_legacy_proxy(&db).unwrap();
+            assert_eq!(db.get_setting("proxy_url").unwrap().as_deref(), Some(""));
+        }
+    }
 
     #[test]
     fn validate_proxy_config_rejects_empty_or_invalid_when_enabled() {

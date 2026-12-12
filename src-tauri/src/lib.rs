@@ -105,6 +105,7 @@ pub fn run() {
             std::fs::create_dir_all(&cache_dir)?;
             let db_path = app_dir.join("email_client.db");
             let db = Database::open(&db_path)?;
+            core::proxy::clean_legacy_proxy(&db)?;
             let idle_manager = IdleManager::new();
             app.manage(AppState {
                 db,
@@ -148,56 +149,91 @@ pub fn run() {
                 .start_all(app.handle().clone());
             Ok(())
         })
-        .invoke_handler(tauri::generate_handler![
-            commands::health_check,
-            commands::detect_provider,
-            commands::list_providers,
-            commands::test_account_connection,
-            commands::add_account,
-            commands::add_oauth_account,
-            commands::get_network_oauth_settings,
-            commands::save_network_oauth_settings,
-            commands::list_accounts,
-            commands::rename_account,
-            commands::update_account,
-            commands::reorder_accounts,
-            commands::delete_account,
-            commands::list_folders,
-            commands::sync_account,
-            commands::load_older_messages,
-            commands::list_messages,
-            commands::get_message_detail,
-            commands::set_message_seen,
-            commands::set_message_flagged,
-            commands::send_email,
-            commands::delete_message,
-            commands::move_message,
-            commands::batch_set_seen,
-            commands::mark_all_seen,
-            commands::batch_delete_messages,
-            commands::batch_move_messages,
-            commands::save_draft,
-            commands::list_drafts,
-            commands::delete_draft,
-            commands::reauthorize_oauth_account,
-            commands::list_contacts,
-            commands::get_cache_stats,
-            commands::clear_local_cache,
-            commands::get_app_preferences,
-            commands::save_app_preferences,
-            commands::export_config_bundle,
-            commands::import_config_bundle,
-            commands::write_text_file,
-            commands::read_text_file,
-            commands::open_attachment,
-            commands::save_attachment_as,
-            commands::search_messages,
-            commands::list_thread_messages,
-            commands::list_all_attachments,
-            commands::get_latest_popup,
-            commands::open_main_from_popup,
-            commands::dismiss_popup,
-        ])
+        .invoke_handler({
+            let dispatch: fn(tauri::ipc::Invoke<tauri::Wry>) -> bool = tauri::generate_handler![
+                commands::health_check,
+                commands::detect_provider,
+                commands::list_providers,
+                commands::test_account_connection,
+                commands::add_account,
+                commands::add_oauth_account,
+                commands::get_network_oauth_settings,
+                commands::save_network_oauth_settings,
+                commands::list_accounts,
+                commands::rename_account,
+                commands::update_account,
+                commands::reorder_accounts,
+                commands::delete_account,
+                commands::list_folders,
+                commands::sync_account,
+                commands::load_older_messages,
+                commands::list_messages,
+                commands::get_message_detail,
+                commands::set_message_seen,
+                commands::set_message_flagged,
+                commands::send_email,
+                commands::delete_message,
+                commands::move_message,
+                commands::batch_set_seen,
+                commands::mark_all_seen,
+                commands::batch_delete_messages,
+                commands::batch_move_messages,
+                commands::save_draft,
+                commands::list_drafts,
+                commands::delete_draft,
+                commands::reauthorize_oauth_account,
+                commands::list_contacts,
+                commands::get_cache_stats,
+                commands::clear_local_cache,
+                commands::get_app_preferences,
+                commands::save_app_preferences,
+                commands::export_config_bundle,
+                commands::import_config_bundle,
+                commands::write_backup_file,
+                commands::read_backup_file,
+                commands::open_attachment,
+                commands::save_attachment_as,
+                commands::search_messages,
+                commands::list_thread_messages,
+                commands::list_all_attachments,
+                commands::get_latest_popup,
+                commands::open_main_from_popup,
+                commands::dismiss_popup,
+            ];
+            move |invoke: tauri::ipc::Invoke<tauri::Wry>| {
+                let allowed = command_allowed(
+                    invoke.message.webview_ref().label(),
+                    invoke.message.command(),
+                );
+                allowed && dispatch(invoke)
+            }
+        })
         .run(tauri::generate_context!())
         .expect("启动 Tauri 应用失败");
+}
+
+fn command_allowed(window: &str, command: &str) -> bool {
+    match window {
+        "main" => true,
+        "mail-popup" => matches!(
+            command,
+            "get_latest_popup" | "open_main_from_popup" | "dismiss_popup"
+        ),
+        _ => false,
+    }
+}
+
+#[test]
+fn notification_window_only_accepts_popup_commands() {
+    assert!(command_allowed("mail-popup", "dismiss_popup"));
+    for name in [
+        "export_config_bundle",
+        "read_backup_file",
+        "write_backup_file",
+        "send_email",
+    ] {
+        assert!(!command_allowed("mail-popup", name));
+        assert!(!command_allowed("unknown", name));
+        assert!(command_allowed("main", name));
+    }
 }

@@ -2,6 +2,7 @@ use crate::storage::db::{NewAttachment, NewMessageHeader};
 use anyhow::{Context, Result};
 use base64::Engine;
 use mail_parser::{HeaderValue, Message, MessageParser, MimeHeaders};
+use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::path::Path;
 use tokio::fs::{self, File};
@@ -128,21 +129,18 @@ pub async fn parse_eml_file(eml_path: &Path, attach_dir: &Path) -> Result<Parsed
         }
 
         // 附件落盘保存：若文件不存在或磁盘长度与 MIME 载荷不一致，采用全局唯一临时文件 + 原子重命名修复残缺缓存
-        fs::create_dir_all(attach_dir).await?;
-        let target_path = attach_dir.join(format!("{}_{}", idx + 1, safe_name));
+        // 序号和内容摘要只用于目录。转发保留文件名，换服务器后复用 UID 也不会覆盖旧草稿。
+        let digest = format!("{:x}", Sha256::digest(bytes));
+        let part_dir = attach_dir.join(format!("{}-{}", idx + 1, &digest[..32]));
+        fs::create_dir_all(&part_dir).await?;
+        let target_path = part_dir.join(&safe_name);
         let expected_len = bytes.len() as u64;
         let cache_valid = tokio::fs::metadata(&target_path)
             .await
             .map(|m| m.is_file() && m.len() == expected_len)
             .unwrap_or(false);
         if !cache_valid {
-            let tmp_path = attach_dir.join(format!(
-                ".{}_{}.{}.{}.tmp",
-                idx + 1,
-                safe_name,
-                std::process::id(),
-                uuid::Uuid::new_v4()
-            ));
+            let tmp_path = part_dir.join(format!(".{}.tmp", uuid::Uuid::new_v4()));
             let mut file = File::create(&tmp_path).await?;
             file.write_all(bytes).await?;
             file.flush().await?;
@@ -363,10 +361,33 @@ pub fn sanitize_filename(name: &str) -> String {
         .chars()
         .map(|c| match c {
             '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|' | '\0' => '_',
+            c if c.is_control() => '_',
             _ => c,
         })
         .collect();
-    let trimmed = cleaned.trim().trim_matches('.');
+    let trimmed = cleaned.trim_matches(|c: char| c == '.' || c.is_whitespace());
+    // Windows 设备名即便带扩展名也不可用。
+    let stem = trimmed
+        .split('.')
+        .next()
+        .unwrap_or_default()
+        .trim_end()
+        .to_ascii_uppercase();
+    if matches!(
+        stem.as_str(),
+        "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$"
+    ) || stem
+        .strip_prefix("COM")
+        .or_else(|| stem.strip_prefix("LPT"))
+        .is_some_and(|n| {
+            matches!(
+                n,
+                "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" | "¹" | "²" | "³"
+            )
+        })
+    {
+        return format!("_{trimmed}");
+    }
     if trimmed.is_empty() {
         "attachment".to_string()
     } else {
@@ -377,6 +398,32 @@ pub fn sanitize_filename(name: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn forwarded_files_keep_display_name_and_distinct_content() {
+        let root = std::env::temp_dir().join(format!("mail-name-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&root).await.unwrap();
+        let eml = root.join("one.eml");
+        let mut paths = Vec::new();
+        for body in ["first", "other"] {
+            let raw=format!("From: a@example.invalid\r\nMIME-Version: 1.0\r\nContent-Type: multipart/mixed; boundary=q\r\n\r\n--q\r\nContent-Type: text/plain\r\n\r\ntest\r\n--q\r\nContent-Type: application/octet-stream\r\nContent-Disposition: attachment; filename=\"2_report.bin\"\r\n\r\n{body}\r\n--q--\r\n");
+            fs::write(&eml, raw).await.unwrap();
+            let part = parse_eml_file(&eml, &root)
+                .await
+                .unwrap()
+                .attachments
+                .remove(0);
+            assert_eq!(
+                Path::new(&part.saved_path).file_name().unwrap(),
+                "2_report.bin"
+            );
+            paths.push(part.saved_path);
+        }
+        assert_ne!(paths[0], paths[1]);
+        assert_eq!(fs::read(&paths[0]).await.unwrap(), b"first");
+        assert_eq!(sanitize_filename("CON.txt"), "_CON.txt");
+        fs::remove_dir_all(root).await.unwrap();
+    }
 
     #[test]
     fn extract_address_list_quotes_display_name_with_comma() {

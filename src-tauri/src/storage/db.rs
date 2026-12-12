@@ -492,8 +492,17 @@ impl Database {
         smtp_port: u16,
         use_ssl: bool,
     ) -> Result<(), rusqlite::Error> {
-        let conn = self.conn.lock().expect("数据库锁异常");
-        conn.execute(
+        let mut conn = self.conn.lock().expect("数据库锁异常");
+        let tx = conn.transaction()?;
+        let changed: bool = tx.query_row(
+            "SELECT imap_host <> ?1 OR imap_port <> ?2 FROM accounts WHERE id = ?3",
+            params![imap_host, imap_port, account_id],
+            |row| row.get(0),
+        )?;
+        if changed {
+            Self::reset_sync_in(&tx, account_id)?;
+        }
+        tx.execute(
             "UPDATE accounts
              SET display_name = ?1, imap_host = ?2, imap_port = ?3, smtp_host = ?4, smtp_port = ?5, use_ssl = ?6
              WHERE id = ?7",
@@ -507,7 +516,7 @@ impl Database {
                 account_id
             ],
         )?;
-        Ok(())
+        tx.commit()
     }
 
     pub fn reorder_accounts(&self, account_ids: &[String]) -> Result<(), rusqlite::Error> {
@@ -536,10 +545,19 @@ impl Database {
         Ok(deleted)
     }
 
-    /// 更换 IMAP 服务器主机后重置该账号所有文件夹同步代次与游标，避免沿用旧服务器 UID 状态
+    #[cfg(test)]
     pub fn reset_account_sync_state(&self, account_id: &str) -> Result<(), rusqlite::Error> {
         let mut conn = self.conn.lock().expect("数据库锁异常");
         let tx = conn.transaction()?;
+        Self::reset_sync_in(&tx, account_id)?;
+        tx.commit()
+    }
+
+    // 配置与同步代次在同一事务内切换，避免在新服务器上复用旧 UID。
+    fn reset_sync_in(
+        tx: &rusqlite::Transaction<'_>,
+        account_id: &str,
+    ) -> Result<(), rusqlite::Error> {
         tx.execute(
             "DELETE FROM messages WHERE account_id = ?1",
             params![account_id],
@@ -548,7 +566,6 @@ impl Database {
             "UPDATE folders SET uid_validity = 0, last_synced_uid = 0, unread_count = 0 WHERE account_id = ?1",
             params![account_id],
         )?;
-        tx.commit()?;
         Ok(())
     }
 
@@ -1376,101 +1393,66 @@ impl Database {
         }
     }
 
-    /// 按 Message-ID / In-Reply-To / 规范化主题聚合同一账号的往来会话邮件
-    pub fn list_thread_messages(&self, message_id: i64) -> Result<Vec<ThreadItem>, rusqlite::Error> {
+    /// 优先按完整引用链关联同账号邮件，再以规范化主题补充。仅在精确过滤后限制数量。
+    pub fn list_thread_messages(
+        &self,
+        message_id: i64,
+    ) -> Result<Vec<ThreadItem>, rusqlite::Error> {
         let conn = self.conn.lock().expect("数据库锁异常");
-        let seed: Option<(String, Option<String>, Option<String>, String)> = conn
+        let seed: Option<(String, String)> = conn
             .query_row(
-                "SELECT account_id, message_id, in_reply_to, subject FROM messages WHERE id = ?1",
-                params![message_id],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+                "SELECT account_id, subject FROM messages WHERE id = ?1",
+                [message_id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
             )
             .optional()?;
-
-        let Some((account_id, rfc_id, in_reply_to, subject)) = seed else {
+        let Some((account_id, subject)) = seed else {
             return Ok(vec![]);
         };
-
-        let norm_subject = normalize_subject(&subject);
-        let like_subject = if norm_subject.is_empty() || norm_subject == "(无主题)" {
-            String::new()
-        } else {
-            format!("%{norm_subject}%")
-        };
-
-        let mut stmt = conn.prepare(
-            "SELECT id, subject, from_name, from_addr, date_ts, snippet, is_seen, message_id, in_reply_to
-             FROM messages
-             WHERE account_id = ?1
-               AND (
-                 id = ?2
-                 OR (?3 != '' AND (message_id = ?3 OR in_reply_to = ?3 OR references_json LIKE ?4))
-                 OR (?5 != '' AND (message_id = ?5 OR in_reply_to = ?5 OR references_json LIKE ?6))
-                 OR (?7 != '' AND subject LIKE ?7)
-               )
-             ORDER BY (id = ?2) DESC, date_ts DESC, uid DESC
-             LIMIT 50",
+        let subject = normalize_subject(&subject);
+        let use_subject = !subject.is_empty() && subject != "(无主题)";
+        let mut stmt=conn.prepare(
+            "WITH seed AS (
+                SELECT message_id, in_reply_to, references_json FROM messages WHERE id = ?1
+             ), links(value) AS (
+                SELECT message_id FROM seed WHERE message_id <> ''
+                UNION SELECT in_reply_to FROM seed WHERE in_reply_to <> ''
+                UNION SELECT j.value FROM seed, json_each(
+                    CASE WHEN json_valid(seed.references_json) THEN seed.references_json ELSE '[]' END
+                ) j WHERE j.value <> ''
+             )
+             SELECT id, subject, from_name, from_addr, date_ts, snippet, is_seen,
+                (coalesce(message_id IN links, 0) OR coalesce(in_reply_to IN links, 0)
+                    OR EXISTS (SELECT 1 FROM json_each(
+                        CASE WHEN json_valid(m.references_json) THEN m.references_json ELSE '[]' END
+                    ) j WHERE j.value IN links)) AS linked
+             FROM messages m
+             WHERE account_id = ?2 AND (id = ?1 OR linked OR (?3 AND instr(subject, ?4) > 0))
+             ORDER BY (id = ?1) DESC, linked DESC, date_ts DESC, uid DESC"
         )?;
-
-        let rfc_val = rfc_id.unwrap_or_default();
-        let rfc_like = if rfc_val.is_empty() {
-            String::new()
-        } else {
-            format!("%{rfc_val}%")
-        };
-        let reply_val = in_reply_to.unwrap_or_default();
-        let reply_like = if reply_val.is_empty() {
-            String::new()
-        } else {
-            format!("%{reply_val}%")
-        };
-
-        let rows = stmt
-            .query_map(
-                params![
-                    account_id,
-                    message_id,
-                    rfc_val,
-                    rfc_like,
-                    reply_val,
-                    reply_like,
-                    like_subject
-                ],
-                |row| {
-                    Ok((
-                        ThreadItem {
-                            id: row.get(0)?,
-                            subject: row.get(1)?,
-                            from_name: row.get(2)?,
-                            from_addr: row.get(3)?,
-                            date_ts: row.get(4)?,
-                            snippet: row.get(5)?,
-                            is_seen: row.get::<_, i64>(6)? != 0,
-                        },
-                        row.get::<_, Option<String>>(7)?,
-                        row.get::<_, Option<String>>(8)?,
-                    ))
-                },
-            )?
-            .collect::<Result<Vec<_>, _>>()?;
-
-        let mut filtered = Vec::new();
-        for (item, mid, irt) in rows {
-            let same_ref = (!rfc_val.is_empty()
-                && (mid.as_deref() == Some(rfc_val.as_str())
-                    || irt.as_deref() == Some(rfc_val.as_str())))
-                || (!reply_val.is_empty()
-                    && (mid.as_deref() == Some(reply_val.as_str())
-                        || irt.as_deref() == Some(reply_val.as_str())));
-            let same_subj =
-                !norm_subject.is_empty() && normalize_subject(&item.subject) == norm_subject;
-            if item.id == message_id || same_ref || same_subj {
-                filtered.push(item);
+        let mut rows = stmt.query(params![message_id, account_id, use_subject, subject])?;
+        let mut items = Vec::new();
+        while let Some(row) = rows.next()? {
+            let id = row.get(0)?;
+            let title: String = row.get(1)?;
+            if id != message_id && !row.get::<_, bool>(7)? && normalize_subject(&title) != subject {
+                continue;
+            }
+            items.push(ThreadItem {
+                id,
+                subject: title,
+                from_name: row.get(2)?,
+                from_addr: row.get(3)?,
+                date_ts: row.get(4)?,
+                snippet: row.get(5)?,
+                is_seen: row.get(6)?,
+            });
+            if items.len() == 50 {
+                break;
             }
         }
-        // 取完最新 50 封（且保证当前邮件在列）后，按时间升序排回时间线展示
-        filtered.sort_by_key(|item| (item.date_ts, item.id));
-        Ok(filtered)
+        items.sort_by_key(|item| (item.date_ts, item.id));
+        Ok(items)
     }
 
     pub fn get_message_references(
@@ -1556,11 +1538,14 @@ impl Database {
             return Ok(vec![]);
         }
         let conn = self.conn.lock().expect("数据库锁异常");
-        let mut stmt = conn.prepare(
-            "SELECT id, account_id, folder_id, uid FROM messages WHERE id = ?1",
-        )?;
+        let mut stmt =
+            conn.prepare("SELECT id, account_id, folder_id, uid FROM messages WHERE id = ?1")?;
         let mut out = Vec::with_capacity(message_ids.len());
+        let mut seen = std::collections::HashSet::new();
         for &mid in message_ids {
+            if !seen.insert(mid) {
+                continue;
+            }
             if let Some(row) = stmt
                 .query_row(params![mid], |r| {
                     Ok((
@@ -1771,7 +1756,13 @@ impl Database {
         let rows = stmt
             .query_map([], |row| {
                 let att_json: String = row.get(9)?;
-                let attachments: Vec<String> = serde_json::from_str(&att_json).unwrap_or_default();
+                let attachments: Vec<String> = serde_json::from_str(&att_json).map_err(|err| {
+                    rusqlite::Error::FromSqlConversionFailure(
+                        9,
+                        rusqlite::types::Type::Text,
+                        Box::new(err),
+                    )
+                })?;
                 Ok(LocalDraft {
                     id: row.get(0)?,
                     account_id: row.get(1)?,
@@ -2033,6 +2024,42 @@ mod tests {
             .unwrap();
         assert_eq!(after_reset, 0);
         assert!(db.get_folder_uid_bounds(folder.id).unwrap().is_none());
+    }
+
+    #[test]
+    fn thread_retains_ancestors_and_older_exact_match() {
+        let db = Database::open(Path::new(":memory:")).unwrap();
+        let acc = make_account("thread");
+        db.insert_account(&acc).unwrap();
+        let folder = db
+            .upsert_folder(&acc.id, "Inbox", "INBOX", "inbox")
+            .unwrap();
+        let mut headers: Vec<_> = (1..=65)
+            .map(|uid| {
+                let mut h = make_header(uid);
+                h.subject = format!("Invoice May extra {uid}");
+                h.message_id = Some(format!("m{uid}"));
+                h.date_ts = uid as i64;
+                h
+            })
+            .collect();
+        headers[0].subject = "Invoice May".into();
+        headers[1].subject = "Re: Invoice May".into();
+        headers[2].subject = "Another topic".into();
+        headers[2].references_json = r#"["m1","missing"]"#.into();
+        headers[2].in_reply_to = Some("missing".into());
+        db.commit_synced_headers(&acc.id, folder.id, 0, 0, 1, false, 65, &headers)
+            .unwrap();
+        let key = |uid| db.get_message_id_by_uid(folder.id, uid).unwrap().unwrap();
+        let ids = |uid| {
+            db.list_thread_messages(key(uid))
+                .unwrap()
+                .into_iter()
+                .map(|i| i.id)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(ids(1), [key(1), key(2), key(3)]);
+        assert_eq!(ids(3), [key(1), key(3)]);
     }
 
     #[test]

@@ -1,3 +1,4 @@
+import { save as saveFileDialog } from "@tauri-apps/plugin-dialog";
 import { invoke } from "@tauri-apps/api/core";
 
 export interface HealthStatus {
@@ -330,6 +331,7 @@ export interface CacheStats {
   fileCount: number;
   remainingBytes?: number;
   remainingFileCount?: number;
+  protectedFileCount?: number;
 }
 
 export interface AppPreferences {
@@ -402,19 +404,33 @@ export const exportConfigBundle = () =>
 export const importConfigBundle = (bundle: ExportedConfigBundle) =>
   invoke<ImportConfigSummary>("import_config_bundle", { bundle });
 
-export const writeTextFile = (path: string, content: string) =>
-  invoke<void>("write_text_file", { path, content });
+export const writeBackupFile = (date: string, content: string) =>
+  invoke<string | null>("write_backup_file", { date, content });
 
-export const readTextFile = (path: string) =>
-  invoke<string>("read_text_file", { path });
+export const readBackupFile = () =>
+  invoke<string | null>("read_backup_file");
 
-export const openAttachment = (attachmentId: number) =>
-  invoke<void>("open_attachment", { attachmentId });
+export async function openAttachment(attachmentId: number, notify: (msg: string) => void) {
+  try {
+    await invoke<void>("open_attachment", { attachmentId });
+  } catch (err) {
+    notify("打开附件失败：" + String(err));
+  }
+}
 
-export const saveAttachmentAs = (
-  attachmentId: number,
-  destinationPath: string
-) => invoke<void>("save_attachment_as", { attachmentId, destinationPath });
+export async function saveAttachmentAs(
+  attachment: Pick<AttachmentRecord, "id" | "filename">,
+  notify: (msg: string) => void
+) {
+  try {
+    const destinationPath = await saveFileDialog({ defaultPath: attachment.filename });
+    if (!destinationPath) return;
+    await invoke<void>("save_attachment_as", { attachmentId: attachment.id, destinationPath });
+    notify("附件已保存到：" + destinationPath);
+  } catch (err) {
+    notify("保存附件失败：" + String(err));
+  }
+}
 
 export const searchMessages = (
   query: string,

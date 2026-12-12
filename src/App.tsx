@@ -1,7 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useVirtualizer } from "@tanstack/react-virtual";
 import { listen } from "@tauri-apps/api/event";
-import { save as saveFileDialog } from "@tauri-apps/plugin-dialog";
 import {
   CheckCheck,
   CheckSquare,
@@ -152,6 +151,7 @@ export default function App() {
 
   const [searchQuery, setSearchQuery] = useState("");
   const [searching, setSearching] = useState(false);
+  const [searchRevision, setSearchRevision] = useState(0);
   const searchInputRef = useRef<HTMLInputElement>(null);
 
   const [selectedId, setSelectedId] = useState<number | null>(null);
@@ -713,6 +713,7 @@ export default function App() {
     const onKeyDown = (e: KeyboardEvent) => {
       if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "k") {
         e.preventDefault();
+        if (document.querySelector('[aria-modal="true"]')) return;
         searchInputRef.current?.focus();
       }
     };
@@ -760,7 +761,7 @@ export default function App() {
         });
     }, 220);
     return () => clearTimeout(timer);
-  }, [searchQuery, view, showToast]);
+  }, [searchQuery, view, searchRevision, showToast]);
 
   const refreshMessagesRef = useRef(refreshMessages);
   refreshMessagesRef.current = refreshMessages;
@@ -1234,6 +1235,7 @@ export default function App() {
           : view.scope === "flagged"
             ? "starred"
             : "folder";
+      const requested = new Set(messages.map((m) => m.id));
       const count = await markAllSeen({
         scope: apiScope,
         accountId: view.scope === "folder" ? view.accountId : undefined,
@@ -1242,7 +1244,11 @@ export default function App() {
       if (count === 0) {
         showToast("当前视图没有未读邮件");
       } else {
-        setMessages((prev) => prev.map((m) => ({ ...m, isSeen: true })));
+        if (isSameViewTarget(viewRef.current, view) && !searchQueryRef.current.trim()) {
+          setMessages((prev) =>
+            prev.map((m) => (requested.has(m.id) ? { ...m, isSeen: true } : m))
+          );
+        }
         await refreshSidebar();
         showToast(`已将 ${count} 封未读邮件全部标为已读`);
       }
@@ -1309,9 +1315,21 @@ export default function App() {
         setMultiSelectMode(false);
         return;
       }
-      const idSet = new Set(ids);
-      if (isSameViewTarget(viewRef.current, originView)) {
-        setMessages((prev) => prev.filter((m) => !idSet.has(m.id)));
+      const idSet = new Set(
+        displayedMessages
+          .filter((m) => selectedIds.has(m.id) && m.folderId !== targetFolderId)
+          .map((m) => m.id)
+      );
+      // 数量不一致时无法据此猜测哪些 ID 成功，重新读取列表。
+      if (moved !== idSet.size) idSet.clear();
+      if (isSameViewTarget(viewRef.current, originView) && searchQueryRef.current === searchQuery) {
+        if (idSet.size > 0) {
+          setMessages((prev) => prev.filter((m) => !idSet.has(m.id)));
+        } else if (searchQuery.trim()) {
+          setSearchRevision((n) => n + 1);
+        } else {
+          await refreshMessages(originView);
+        }
       }
       if (selectedIdRef.current !== null && idSet.has(selectedIdRef.current)) {
         setSelectedId(null);
@@ -1326,6 +1344,9 @@ export default function App() {
       setMultiSelectMode(false);
     } catch (err) {
       showToast(`批量移动失败：${String(err)}`);
+      if (searchQueryRef.current.trim()) setSearchRevision((n) => n + 1);
+      else void refreshMessages(viewRef.current);
+      void refreshSidebar();
     } finally {
       setBatchBusy(false);
     }
@@ -1436,10 +1457,14 @@ export default function App() {
   };
 
   const handleMoveMessage = async (id: number, targetFolderId: number) => {
+    if (messages.some((m) => m.id === id && m.folderId === targetFolderId)) {
+      showToast("邮件已在目标文件夹中，无需移动");
+      return;
+    }
     const originView = viewRef.current;
     try {
       await moveMessage(id, targetFolderId);
-      if (isSameViewTarget(viewRef.current, originView)) {
+      if (isSameViewTarget(viewRef.current, originView) && searchQueryRef.current === searchQuery) {
         setMessages((prev) => prev.filter((m) => m.id !== id));
       }
       if (selectedIdRef.current === id) {
@@ -2173,7 +2198,7 @@ export default function App() {
                   <div className="flex items-start justify-between gap-2">
                     <button
                       type="button"
-                      onClick={() => void openAttachment(att.id)}
+                      onClick={() => void openAttachment(att.id, showToast)}
                       className="min-w-0 flex-1 cursor-pointer text-left"
                       title="点击使用系统默认程序打开"
                     >
@@ -2186,15 +2211,7 @@ export default function App() {
                     </button>
                     <button
                       type="button"
-                      onClick={async () => {
-                        const dest = await saveFileDialog({
-                          defaultPath: att.filename,
-                        });
-                        if (dest) {
-                          await saveAttachmentAs(att.id, dest);
-                          showToast(`已保存：${dest}`);
-                        }
-                      }}
+                      onClick={() => void saveAttachmentAs(att, showToast)}
                       aria-label={`另存 ${att.filename}`}
                       title="另存为"
                       className="cursor-pointer rounded p-1.5 text-slate-400 hover:bg-blue-50 hover:text-blue-600"
@@ -2580,6 +2597,7 @@ export default function App() {
         mailSignature={mailSignature}
         accountSignatures={accountSignatures}
         onClose={() => setComposeOpen(false)}
+        onNotify={showToast}
         onDraftChanged={() => void refreshDrafts()}
         onSent={(msg, sentAccountId) => {
           showToast(msg);

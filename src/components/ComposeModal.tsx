@@ -57,6 +57,7 @@ interface ComposeModalProps {
   onClose: () => void;
   onSent: (msg: string, accountId: string) => void;
   onDraftChanged?: () => void;
+  onNotify: (msg: string) => void;
 }
 
 function AddressAutocompleteInput({
@@ -239,8 +240,10 @@ export default function ComposeModal({
   onClose,
   onSent,
   onDraftChanged,
+  onNotify,
 }: ComposeModalProps) {
-  const [activeDraftId, setActiveDraftId] = useState<string | null>(null);
+  // 保存和发送捕获同一封草稿的会话。后打开的写信窗口拥有独立的对象。
+  const draftSession = useRef<{ id: string | null; sent: boolean }>({ id: null, sent: false });
   const [accountId, setAccountId] = useState("");
   const [to, setTo] = useState("");
   const [cc, setCc] = useState("");
@@ -261,7 +264,8 @@ export default function ComposeModal({
   accountsRef.current = accounts;
   const savedSnapshotRef = useRef("");
   const sessionSeqRef = useRef(0);
-  const sentSessionRef = useRef<number | null>(null);
+  const includeQuoteRef = useRef(includeQuote);
+  includeQuoteRef.current = includeQuote;
   const accountIdRef = useRef(accountId);
   accountIdRef.current = accountId;
   const toRef = useRef(to);
@@ -291,7 +295,8 @@ export default function ComposeModal({
     curSubject: string,
     curPlain: string,
     curHtml: string,
-    curAtts: string[]
+    curAtts: string[],
+    withQuote: boolean
   ) =>
     JSON.stringify([
       curAccountId,
@@ -302,6 +307,7 @@ export default function ComposeModal({
       curPlain.trim(),
       curHtml.trim(),
       curAtts,
+      withQuote,
     ]);
 
   const handleRequestClose = () => {
@@ -329,7 +335,8 @@ export default function ComposeModal({
       subject,
       curPlain,
       curHtml,
-      attachments
+      attachments,
+      includeQuote
     );
     const hasContent =
       Boolean(
@@ -418,7 +425,8 @@ export default function ComposeModal({
     setSavingDraft(false);
     if (!open) return;
     const defaultAcc = draft?.accountId || accountsRef.current[0]?.id || "";
-    setActiveDraftId(draft?.draftId ?? null);
+    draftSession.current = { id: draft?.draftId ?? null, sent: false };
+    const hasQuote = Boolean(draft?.quotedHtml || draft?.quotedPlain);
     setAccountId(defaultAcc);
     setTo(draft?.to ?? "");
     setCc(draft?.cc ?? "");
@@ -427,7 +435,7 @@ export default function ComposeModal({
     setShowBcc(Boolean(draft?.bcc));
     setSubject(draft?.subject ?? "");
     setAttachments(draft?.initialAttachments ?? []);
-    setIncludeQuote(Boolean(draft?.quotedHtml || draft?.quotedPlain));
+    setIncludeQuote(hasQuote);
     setQuoteHeight(320);
     setDraftNotice(null);
     setErrorMsg(null);
@@ -478,7 +486,8 @@ export default function ComposeModal({
       draft?.subject ?? "",
       initialPlainText,
       initialHtmlText,
-      draft?.initialAttachments ?? []
+      draft?.initialAttachments ?? [],
+      hasQuote
     );
   }, [open, draft, mailSignature, accountSignatures]);
 
@@ -522,7 +531,18 @@ export default function ComposeModal({
     }
   };
 
+  const removeSentDraft = async (id: string) => {
+    try {
+      await deleteDraft(id);
+    } catch (err) {
+      onNotify("邮件已发送，但草稿清理失败，请勿重复发送。" + String(err));
+    }
+    onDraftChanged?.();
+  };
+
   const handleSaveDraft = async () => {
+    if (sending || savingDraft) return;
+    const session = draftSession.current;
     const reqSession = sessionSeqRef.current;
     const reqAccountId = accountId;
     const reqTo = to;
@@ -540,7 +560,8 @@ export default function ComposeModal({
       reqSubject,
       reqPlain,
       reqHtml,
-      reqAttachments
+      reqAttachments,
+      includeQuote
     );
 
     setErrorMsg(null);
@@ -548,7 +569,7 @@ export default function ComposeModal({
     setSavingDraft(true);
     try {
       const saved: LocalDraft = await saveDraft({
-        id: activeDraftId,
+        id: session.id,
         accountId: reqAccountId,
         mode: draft?.mode ?? "new",
         toText: reqTo,
@@ -568,9 +589,8 @@ export default function ComposeModal({
         referencesHeader: draft?.references ?? null,
       });
       // 若草稿保存期间邮件已经发出，立即清理迟到落库的残留草稿，防止再次误发
-      if (sentSessionRef.current === reqSession) {
-        await deleteDraft(saved.id).catch(() => {});
-        onDraftChanged?.();
+      if (session.sent) {
+        await removeSentDraft(saved.id);
         return;
       }
       onDraftChanged?.();
@@ -578,7 +598,7 @@ export default function ComposeModal({
       if (reqSession !== sessionSeqRef.current) {
         return;
       }
-      setActiveDraftId(saved.id);
+      session.id = saved.id;
       // 快照严格记录实际提交保存的内容，避免保存期间新增输入被误判为已保存
       savedSnapshotRef.current = reqSnap;
       const latestSnap = buildSnapshot(
@@ -589,7 +609,8 @@ export default function ComposeModal({
         subjectRef.current,
         editorRef.current?.innerText ?? "",
         editorRef.current?.innerHTML ?? "",
-        attachmentsRef.current
+        attachmentsRef.current,
+        includeQuoteRef.current
       );
       setDraftNotice(
         latestSnap === reqSnap
@@ -657,7 +678,8 @@ export default function ComposeModal({
       }
     }
 
-    const sendSession = sessionSeqRef.current;
+    const session = draftSession.current;
+    if (sending || session.sent) return;
     setSending(true);
     try {
       const msg = await sendEmail({
@@ -672,13 +694,10 @@ export default function ComposeModal({
         references: draft?.references ?? null,
         attachmentPaths: attachments,
       });
-      sentSessionRef.current = sendSession;
+      session.sent = true;
       sessionSeqRef.current += 1;
-      if (activeDraftId) {
-        await deleteDraft(activeDraftId).catch(() => {});
-        onDraftChanged?.();
-      }
       onSent(msg, accountId);
+      if (session.id) await removeSentDraft(session.id);
       onClose();
     } catch (err) {
       setErrorMsg(String(err));
