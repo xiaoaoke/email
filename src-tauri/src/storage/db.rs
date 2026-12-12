@@ -968,11 +968,12 @@ impl Database {
         Ok(removed)
     }
 
-    /// 插入历史更早邮件头（不倒退 last_synced_uid 游标）
+    /// 插入历史更早邮件头（不倒退 last_synced_uid 游标，并在事务内校验 UIDVALIDITY 代次）
     pub fn insert_older_headers(
         &self,
         account_id: &str,
         folder_id: i64,
+        expected_uid_validity: u32,
         headers: &[NewMessageHeader],
     ) -> Result<usize, rusqlite::Error> {
         if headers.is_empty() {
@@ -980,6 +981,24 @@ impl Database {
         }
         let mut conn = self.conn.lock().expect("数据库锁异常");
         let tx = conn.transaction()?;
+
+        // 事务内校验当前文件夹代次，防止邮箱重建后将旧代次历史邮件头写进新代次
+        let current_uid_validity: Option<u32> = tx
+            .query_row(
+                "SELECT uid_validity FROM folders WHERE id = ?1",
+                params![folder_id],
+                |row| Ok(row.get::<_, i64>(0)? as u32),
+            )
+            .optional()?;
+        let Some(current_uv) = current_uid_validity else {
+            tx.commit()?;
+            return Ok(0);
+        };
+        if expected_uid_validity != 0 && current_uv != 0 && current_uv != expected_uid_validity {
+            tx.commit()?;
+            return Ok(0);
+        }
+
         let mut inserted = 0usize;
         {
             let mut stmt = tx.prepare(
@@ -1923,5 +1942,31 @@ mod tests {
         assert_eq!(f.uid_validity, 0);
         assert_eq!(f.last_synced_uid, 0);
         assert!(db.get_folder_uid_bounds(folder.id).unwrap().is_none());
+    }
+
+    #[test]
+    fn insert_older_headers_rejects_stale_uid_validity() {
+        let db = open_temp_db("older_stale_uv");
+        let acc = make_account("acc-older");
+        db.insert_account(&acc).unwrap();
+        let folder = db.upsert_folder(&acc.id, "收件箱", "INBOX", "inbox").unwrap();
+
+        // 文件夹已推进至第 11 代，当前仅有 UID 20
+        db.commit_synced_headers(&acc.id, folder.id, 0, 0, 11, false, 20, &[make_header(20)])
+            .unwrap();
+
+        // 迟到的第 10 代历史邮件头必须被事务拦截，不能写入新代次文件夹
+        let stale_inserted = db
+            .insert_older_headers(&acc.id, folder.id, 10, &[make_header(5)])
+            .unwrap();
+        assert_eq!(stale_inserted, 0);
+        assert_eq!(db.get_folder_uid_bounds(folder.id).unwrap(), Some((20, 20, 1)));
+
+        // 同代次（第 11 代）历史邮件头正常写入
+        let valid_inserted = db
+            .insert_older_headers(&acc.id, folder.id, 11, &[make_header(5)])
+            .unwrap();
+        assert_eq!(valid_inserted, 1);
+        assert_eq!(db.get_folder_uid_bounds(folder.id).unwrap(), Some((5, 20, 2)));
     }
 }

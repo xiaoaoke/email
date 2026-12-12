@@ -1,13 +1,67 @@
 use crate::storage::db::Database;
 use anyhow::{anyhow, Context, Result};
+use rustls::pki_types::ServerName;
 use serde::{Deserialize, Serialize};
+use std::io;
+use std::pin::Pin;
+use std::sync::Arc;
+use std::task::{Context as TaskContext, Poll};
 use std::time::Duration;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::net::TcpStream;
 use tokio::time::timeout;
+use tokio_rustls::client::TlsStream;
+use tokio_rustls::TlsConnector;
 use url::Url;
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
+
+/// 统一代理传输流：普通 TCP（直连 / HTTP / SOCKS5）或加密 TLS（HTTPS 代理首段隧道）
+#[derive(Debug)]
+pub enum ProxyStream {
+    Plain(TcpStream),
+    Tls(Box<TlsStream<TcpStream>>),
+}
+
+impl AsyncRead for ProxyStream {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut TaskContext<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        match self.get_mut() {
+            ProxyStream::Plain(s) => Pin::new(s).poll_read(cx, buf),
+            ProxyStream::Tls(s) => Pin::new(s).poll_read(cx, buf),
+        }
+    }
+}
+
+impl AsyncWrite for ProxyStream {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        cx: &mut TaskContext<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        match self.get_mut() {
+            ProxyStream::Plain(s) => Pin::new(s).poll_write(cx, buf),
+            ProxyStream::Tls(s) => Pin::new(s).poll_write(cx, buf),
+        }
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<io::Result<()>> {
+        match self.get_mut() {
+            ProxyStream::Plain(s) => Pin::new(s).poll_flush(cx),
+            ProxyStream::Tls(s) => Pin::new(s).poll_flush(cx),
+        }
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<io::Result<()>> {
+        match self.get_mut() {
+            ProxyStream::Plain(s) => Pin::new(s).poll_shutdown(cx),
+            ProxyStream::Tls(s) => Pin::new(s).poll_shutdown(cx),
+        }
+    }
+}
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -31,7 +85,37 @@ pub fn load_proxy_config(db: &Database) -> ProxyConfig {
     ProxyConfig { enabled, url }
 }
 
+/// 校验代理配置：开启代理时必须填写有效的 http / https / socks5 / socks5h 地址与端口
+pub fn validate_proxy_config(cfg: &ProxyConfig) -> Result<()> {
+    if !cfg.enabled {
+        return Ok(());
+    }
+    let raw = cfg.url.trim();
+    if raw.is_empty() {
+        return Err(anyhow!(
+            "已启用本地代理，但代理地址为空（请填写如 http://127.0.0.1:7890 或 socks5://127.0.0.1:7891，或关闭代理开关）"
+        ));
+    }
+    let parsed = Url::parse(raw).with_context(|| {
+        format!("代理地址格式错误（示例：http://127.0.0.1:7890 或 socks5://127.0.0.1:7891）: {raw}")
+    })?;
+    let scheme = parsed.scheme().to_ascii_lowercase();
+    if !matches!(scheme.as_str(), "http" | "https" | "socks5" | "socks5h") {
+        return Err(anyhow!(
+            "不支持的代理协议: {scheme}（仅支持 http://、https://、socks5:// 或 socks5h://）"
+        ));
+    }
+    if parsed.host_str().is_none() {
+        return Err(anyhow!("代理地址缺少主机名: {raw}"));
+    }
+    if parsed.port_or_known_default().is_none() {
+        return Err(anyhow!("代理地址缺少端口号: {raw}"));
+    }
+    Ok(())
+}
+
 pub fn save_proxy_config(db: &Database, cfg: &ProxyConfig) -> Result<()> {
+    validate_proxy_config(cfg)?;
     db.set_setting("proxy_enabled", if cfg.enabled { "true" } else { "false" })?;
     db.set_setting("proxy_url", cfg.url.trim())?;
     Ok(())
@@ -40,7 +124,8 @@ pub fn save_proxy_config(db: &Database, cfg: &ProxyConfig) -> Result<()> {
 pub fn build_http_client(proxy: Option<&ProxyConfig>) -> Result<reqwest::Client> {
     let mut builder = reqwest::Client::builder().timeout(Duration::from_secs(25));
     if let Some(cfg) = proxy {
-        if cfg.enabled && !cfg.url.trim().is_empty() {
+        if cfg.enabled {
+            validate_proxy_config(cfg)?;
             let p = reqwest::Proxy::all(cfg.url.trim())
                 .with_context(|| format!("代理地址格式无效: {}", cfg.url))?;
             builder = builder.proxy(p);
@@ -49,22 +134,62 @@ pub fn build_http_client(proxy: Option<&ProxyConfig>) -> Result<reqwest::Client>
     builder.build().context("初始化 HTTP 客户端失败")
 }
 
-/// 建立目标 TCP 连接：未开启代理时直连，开启代理时自动通过 HTTP CONNECT 或 SOCKS5 隧道建立连接
+async fn http_connect_handshake<S: AsyncRead + AsyncWrite + Unpin>(
+    stream: &mut S,
+    target_host: &str,
+    target_port: u16,
+) -> Result<()> {
+    let req = format!(
+        "CONNECT {target_host}:{target_port} HTTP/1.1\r\nHost: {target_host}:{target_port}\r\nProxy-Connection: Keep-Alive\r\n\r\n"
+    );
+    stream.write_all(req.as_bytes()).await?;
+    stream.flush().await?;
+
+    let mut buf = Vec::with_capacity(512);
+    let mut tmp = [0u8; 256];
+    loop {
+        let n = timeout(CONNECT_TIMEOUT, stream.read(&mut tmp))
+            .await
+            .context("等待 HTTP 代理响应超时")??;
+        if n == 0 {
+            return Err(anyhow!("HTTP 代理提前关闭连接"));
+        }
+        buf.extend_from_slice(&tmp[..n]);
+        if buf.windows(4).any(|w| w == b"\r\n\r\n") {
+            break;
+        }
+        if buf.len() > 8192 {
+            return Err(anyhow!("HTTP 代理响应头过长"));
+        }
+    }
+    let status_line = String::from_utf8_lossy(&buf)
+        .lines()
+        .next()
+        .unwrap_or_default()
+        .to_string();
+    if !status_line.contains(" 200 ") {
+        return Err(anyhow!("HTTP 代理 CONNECT 失败: {status_line}"));
+    }
+    Ok(())
+}
+
+/// 建立目标 TCP 连接：未开启代理时直连，开启代理时严格校验配置并通过 HTTP / HTTPS(TLS) / SOCKS5 隧道建立连接
 pub async fn connect_tcp(
     target_host: &str,
     target_port: u16,
     proxy: Option<&ProxyConfig>,
-) -> Result<TcpStream> {
-    let Some(cfg) = proxy.filter(|p| p.enabled && !p.url.trim().is_empty()) else {
+) -> Result<ProxyStream> {
+    let Some(cfg) = proxy.filter(|p| p.enabled) else {
         let addr = format!("{target_host}:{target_port}");
-        return timeout(CONNECT_TIMEOUT, TcpStream::connect(&addr))
+        let tcp = timeout(CONNECT_TIMEOUT, TcpStream::connect(&addr))
             .await
             .context("连接服务器超时")?
-            .with_context(|| format!("无法连接到 {addr}"));
+            .with_context(|| format!("无法连接到 {addr}"))?;
+        return Ok(ProxyStream::Plain(tcp));
     };
 
-    let parsed = Url::parse(cfg.url.trim())
-        .with_context(|| format!("代理地址格式错误（示例：http://127.0.0.1:7890 或 socks5://127.0.0.1:7891）: {}", cfg.url))?;
+    validate_proxy_config(cfg)?;
+    let parsed = Url::parse(cfg.url.trim())?;
     let scheme = parsed.scheme().to_ascii_lowercase();
     let proxy_host = parsed
         .host_str()
@@ -82,39 +207,26 @@ pub async fn connect_tcp(
     .with_context(|| format!("无法连接到代理服务器 {proxy_host}:{proxy_port}"))?;
 
     match scheme.as_str() {
-        "http" | "https" => {
-            let req = format!(
-                "CONNECT {target_host}:{target_port} HTTP/1.1\r\nHost: {target_host}:{target_port}\r\nProxy-Connection: Keep-Alive\r\n\r\n"
-            );
-            stream.write_all(req.as_bytes()).await?;
-            stream.flush().await?;
-
-            let mut buf = Vec::with_capacity(512);
-            let mut tmp = [0u8; 256];
-            loop {
-                let n = timeout(CONNECT_TIMEOUT, stream.read(&mut tmp))
-                    .await
-                    .context("等待 HTTP 代理响应超时")??;
-                if n == 0 {
-                    return Err(anyhow!("HTTP 代理提前关闭连接"));
-                }
-                buf.extend_from_slice(&tmp[..n]);
-                if buf.windows(4).any(|w| w == b"\r\n\r\n") {
-                    break;
-                }
-                if buf.len() > 8192 {
-                    return Err(anyhow!("HTTP 代理响应头过长"));
-                }
-            }
-            let status_line = String::from_utf8_lossy(&buf)
-                .lines()
-                .next()
-                .unwrap_or_default()
-                .to_string();
-            if !status_line.contains(" 200 ") {
-                return Err(anyhow!("HTTP 代理 CONNECT 失败: {status_line}"));
-            }
-            Ok(stream)
+        "http" => {
+            http_connect_handshake(&mut stream, target_host, target_port).await?;
+            Ok(ProxyStream::Plain(stream))
+        }
+        "https" => {
+            // 先与 HTTPS 代理服务器完成首段 TLS 握手，再在加密通道内发送 CONNECT
+            let mut root_store = rustls::RootCertStore::empty();
+            root_store.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+            let tls_config = rustls::ClientConfig::builder()
+                .with_root_certificates(root_store)
+                .with_no_client_auth();
+            let connector = TlsConnector::from(Arc::new(tls_config));
+            let server_name = ServerName::try_from(proxy_host.to_string())
+                .map_err(|_| anyhow!("无效的 HTTPS 代理主机名: {proxy_host}"))?;
+            let mut tls_stream = timeout(CONNECT_TIMEOUT, connector.connect(server_name, stream))
+                .await
+                .context("HTTPS 代理 TLS 握手超时")?
+                .context("HTTPS 代理 TLS 握手失败")?;
+            http_connect_handshake(&mut tls_stream, target_host, target_port).await?;
+            Ok(ProxyStream::Tls(Box::new(tls_stream)))
         }
         "socks5" | "socks5h" => {
             // RFC 1928 无认证握手
@@ -163,8 +275,52 @@ pub async fn connect_tcp(
                 }
                 _ => return Err(anyhow!("SOCKS5 响应地址类型未知")),
             }
-            Ok(stream)
+            Ok(ProxyStream::Plain(stream))
         }
-        other => Err(anyhow!("不支持的代理协议: {other}（仅支持 http:// 或 socks5://）")),
+        other => Err(anyhow!("不支持的代理协议: {other}（仅支持 http://、https:// 或 socks5://）")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn validate_proxy_config_rejects_empty_or_invalid_when_enabled() {
+        assert!(validate_proxy_config(&ProxyConfig {
+            enabled: false,
+            url: String::new(),
+        })
+        .is_ok());
+
+        assert!(validate_proxy_config(&ProxyConfig {
+            enabled: true,
+            url: "   ".to_string(),
+        })
+        .is_err());
+
+        assert!(validate_proxy_config(&ProxyConfig {
+            enabled: true,
+            url: "ftp://127.0.0.1:21".to_string(),
+        })
+        .is_err());
+
+        assert!(validate_proxy_config(&ProxyConfig {
+            enabled: true,
+            url: "http://127.0.0.1:7890".to_string(),
+        })
+        .is_ok());
+
+        assert!(validate_proxy_config(&ProxyConfig {
+            enabled: true,
+            url: "https://proxy.example.com:8443".to_string(),
+        })
+        .is_ok());
+
+        assert!(validate_proxy_config(&ProxyConfig {
+            enabled: true,
+            url: "socks5://127.0.0.1:7891".to_string(),
+        })
+        .is_ok());
     }
 }

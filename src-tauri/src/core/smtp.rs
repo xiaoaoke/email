@@ -138,21 +138,17 @@ pub async fn send_email(
     let tls_params = TlsParameters::new(account.smtp_host.clone())
         .with_context(|| format!("初始化 SMTP TLS 参数失败: {}", account.smtp_host))?;
 
-    // 465 端口使用隐式 SSL/TLS Wrapper，其余（如 587）使用 STARTTLS
+    // 465 端口使用隐式 SSL/TLS Wrapper，其余（如 587）强制使用 STARTTLS，绝不降级明文发信
     let tls_mode = if account.smtp_port == 465 {
         Tls::Wrapper(tls_params)
-    } else if account.use_ssl {
-        Tls::Required(tls_params)
     } else {
-        Tls::Opportunistic(tls_params)
+        Tls::Required(tls_params)
     };
 
     let creds = Credentials::new(account.email.clone(), password.to_string());
 
-    // 若启用了本地代理，则通过本地临时 TCP 转发器走代理隧道（同时保持真实 SMTP 域名 TLS SNI 与证书校验）
-    let use_proxy = proxy_cfg
-        .map(|p| p.enabled && !p.url.trim().is_empty())
-        .unwrap_or(false);
+    // 若启用了本地代理，则强制通过本地临时 TCP 转发器走代理隧道（空地址会在 connect_tcp 中直接报错，绝不静默直连）
+    let use_proxy = proxy_cfg.map(|p| p.enabled).unwrap_or(false);
 
     let (connect_host, connect_port, _relay_guard) = if use_proxy {
         let upstream = proxy::connect_tcp(&account.smtp_host, account.smtp_port, proxy_cfg)

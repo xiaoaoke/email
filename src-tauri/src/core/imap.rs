@@ -6,21 +6,81 @@ use async_imap::{Authenticator, Session};
 use base64::Engine;
 use futures::TryStreamExt;
 use rustls::pki_types::ServerName;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 use tokio::fs::{self, File};
 use tokio::io::AsyncWriteExt;
-use tokio::net::TcpStream;
 use tokio::time::timeout;
 use tokio_rustls::client::TlsStream;
 use tokio_rustls::TlsConnector;
 
-pub type ImapSession = Session<TlsStream<TcpStream>>;
+pub type ImapSession = Session<TlsStream<proxy::ProxyStream>>;
 
 static FOLDER_SYNC_LOCKS: OnceLock<Mutex<HashMap<i64, Arc<tokio::sync::Mutex<()>>>>> =
     OnceLock::new();
+
+type MoveCopyKey = (String, String, u32, u32, String);
+static COPIED_MOVE_TRACKER: OnceLock<Mutex<HashSet<MoveCopyKey>>> = OnceLock::new();
+
+fn mark_move_copied(
+    account_id: &str,
+    from_folder: &str,
+    uid_validity: u32,
+    uids: &[u32],
+    to_folder: &str,
+) {
+    let set = COPIED_MOVE_TRACKER.get_or_init(|| Mutex::new(HashSet::new()));
+    let mut guard = set.lock().unwrap_or_else(|e| e.into_inner());
+    for &uid in uids {
+        guard.insert((
+            account_id.to_string(),
+            from_folder.to_string(),
+            uid_validity,
+            uid,
+            to_folder.to_string(),
+        ));
+    }
+}
+
+fn is_move_copied(
+    account_id: &str,
+    from_folder: &str,
+    uid_validity: u32,
+    uid: u32,
+    to_folder: &str,
+) -> bool {
+    let set = COPIED_MOVE_TRACKER.get_or_init(|| Mutex::new(HashSet::new()));
+    let guard = set.lock().unwrap_or_else(|e| e.into_inner());
+    guard.contains(&(
+        account_id.to_string(),
+        from_folder.to_string(),
+        uid_validity,
+        uid,
+        to_folder.to_string(),
+    ))
+}
+
+fn clear_move_copied(
+    account_id: &str,
+    from_folder: &str,
+    uid_validity: u32,
+    uids: &[u32],
+    to_folder: &str,
+) {
+    let set = COPIED_MOVE_TRACKER.get_or_init(|| Mutex::new(HashSet::new()));
+    let mut guard = set.lock().unwrap_or_else(|e| e.into_inner());
+    for &uid in uids {
+        guard.remove(&(
+            account_id.to_string(),
+            from_folder.to_string(),
+            uid_validity,
+            uid,
+            to_folder.to_string(),
+        ));
+    }
+}
 
 /// 按 folder_id 串行协调后台 IDLE 与手动同步任务，防止并发写回导致代次或游标倒退
 pub fn folder_sync_lock(folder_id: i64) -> Arc<tokio::sync::Mutex<()>> {
@@ -164,7 +224,7 @@ pub async fn fetch_remote_folders(session: &mut ImapSession) -> Result<Vec<Remot
     while let Some(name) = stream.try_next().await? {
         let remote_name = name.name().to_string();
         let decoded = decode_imap_utf7(&remote_name);
-        let role = infer_folder_role(&remote_name, &decoded);
+        let role = infer_folder_role(name.attributes(), &remote_name, &decoded);
         let display_name = localized_folder_name(&role, &decoded);
 
         result.push(RemoteFolder {
@@ -538,15 +598,46 @@ pub async fn move_remote_message(
     select_and_verify_uid_validity(&mut session, from_folder, expected_uid_validity).await?;
 
     let uid_str = uid.to_string();
-    // 优先使用 RFC 6851 UID MOVE（原子移动，不影响其他邮件）
-    if session.uid_mv(&uid_str, to_folder).await.is_err() {
+    let already_copied = is_move_copied(
+        &account.id,
+        from_folder,
+        expected_uid_validity,
+        uid,
+        to_folder,
+    );
+    if already_copied {
+        // 前次移动已完成 UID COPY 但源邮件清理失败，本次重试跳过复制直接清除源邮件，避免目标目录出现重复副本
+        uid_store_checked(&mut session, &uid_str, "+FLAGS.SILENT (\\Deleted)").await?;
+        uid_expunge_checked(&mut session, &uid_str).await?;
+        clear_move_copied(
+            &account.id,
+            from_folder,
+            expected_uid_validity,
+            &[uid],
+            to_folder,
+        );
+    } else if session.uid_mv(&uid_str, to_folder).await.is_err() {
         // 服务器不支持 MOVE 扩展时，回退 UID COPY + 标记删除 + 限定单 UID 的 UID EXPUNGE
         session
             .uid_copy(&uid_str, to_folder)
             .await
             .with_context(|| format!("复制邮件到目标文件夹 {to_folder} 失败"))?;
+        mark_move_copied(
+            &account.id,
+            from_folder,
+            expected_uid_validity,
+            &[uid],
+            to_folder,
+        );
         uid_store_checked(&mut session, &uid_str, "+FLAGS.SILENT (\\Deleted)").await?;
         uid_expunge_checked(&mut session, &uid_str).await?;
+        clear_move_copied(
+            &account.id,
+            from_folder,
+            expected_uid_validity,
+            &[uid],
+            to_folder,
+        );
     }
 
     let _ = session.logout().await;
@@ -576,11 +667,10 @@ pub async fn delete_remote_message(
             )
             .await;
         }
+        if !allow_permanent {
+            return Err(anyhow!("PERMANENT_DELETE_CONFIRM_REQUIRED"));
+        }
     } else if !allow_permanent {
-        return Err(anyhow!("TRASH_NOT_FOUND"));
-    }
-
-    if !allow_permanent && trash_folder != Some(from_folder) {
         return Err(anyhow!("TRASH_NOT_FOUND"));
     }
 
@@ -669,19 +759,54 @@ pub async fn move_remote_messages_batch(
     select_and_verify_uid_validity(&mut session, from_folder, expected_uid_validity).await?;
 
     for chunk in uids.chunks(100) {
+        let (copied_uids, uncopied_uids): (Vec<u32>, Vec<u32>) = chunk.iter().copied().partition(
+            |&uid| {
+                is_move_copied(
+                    &account.id,
+                    from_folder,
+                    expected_uid_validity,
+                    uid,
+                    to_folder,
+                )
+            },
+        );
         let uid_set = chunk
             .iter()
             .map(|u| u.to_string())
             .collect::<Vec<_>>()
             .join(",");
-        if session.uid_mv(&uid_set, to_folder).await.is_err() {
+
+        if copied_uids.is_empty() && session.uid_mv(&uid_set, to_folder).await.is_ok() {
+            continue;
+        }
+
+        if !uncopied_uids.is_empty() {
+            let copy_set = uncopied_uids
+                .iter()
+                .map(|u| u.to_string())
+                .collect::<Vec<_>>()
+                .join(",");
             session
-                .uid_copy(&uid_set, to_folder)
+                .uid_copy(&copy_set, to_folder)
                 .await
                 .with_context(|| format!("批量复制邮件到目标文件夹 {to_folder} 失败"))?;
-            uid_store_checked(&mut session, &uid_set, "+FLAGS.SILENT (\\Deleted)").await?;
-            uid_expunge_checked(&mut session, &uid_set).await?;
+            mark_move_copied(
+                &account.id,
+                from_folder,
+                expected_uid_validity,
+                &uncopied_uids,
+                to_folder,
+            );
         }
+        uid_store_checked(&mut session, &uid_set, "+FLAGS.SILENT (\\Deleted)").await?;
+        uid_expunge_checked(&mut session, &uid_set).await?;
+        clear_move_copied(
+            &account.id,
+            from_folder,
+            expected_uid_validity,
+            chunk,
+            to_folder,
+        );
     }
 
     let _ = session.logout().await;
@@ -715,11 +840,10 @@ pub async fn delete_remote_messages_batch(
             )
             .await;
         }
+        if !allow_permanent {
+            return Err(anyhow!("PERMANENT_DELETE_CONFIRM_REQUIRED"));
+        }
     } else if !allow_permanent {
-        return Err(anyhow!("TRASH_NOT_FOUND"));
-    }
-
-    if !allow_permanent && trash_folder != Some(from_folder) {
         return Err(anyhow!("TRASH_NOT_FOUND"));
     }
 
@@ -772,21 +896,60 @@ fn should_send_imap_id(host: &str, email: &str) -> bool {
         || e.ends_with("@yeah.net")
 }
 
-fn infer_folder_role(remote_name: &str, decoded: &str) -> String {
-    let lower = remote_name.to_ascii_lowercase();
-    let d = decoded.to_ascii_lowercase();
-    if lower == "inbox" || d == "收件箱" {
-        "inbox".to_string()
-    } else if lower.contains("sent") || d.contains("已发送") || d.contains("发件箱") {
-        "sent".to_string()
-    } else if lower.contains("draft") || d.contains("草稿") {
-        "drafts".to_string()
-    } else if lower.contains("trash") || lower.contains("deleted") || d.contains("已删除") || d.contains("废纸篓") {
-        "trash".to_string()
-    } else if lower.contains("junk") || lower.contains("spam") || d.contains("垃圾") {
-        "junk".to_string()
-    } else {
-        "custom".to_string()
+fn infer_role_from_attributes(attrs: &[async_imap::types::NameAttribute<'_>]) -> Option<String> {
+    for attr in attrs {
+        let token = match attr {
+            async_imap::types::NameAttribute::Extension(raw) => raw.to_ascii_lowercase(),
+            other => format!("{other:?}").to_ascii_lowercase(),
+        };
+        let normalized = token.trim_start_matches('\\');
+        match normalized {
+            "trash" => return Some("trash".to_string()),
+            "sent" => return Some("sent".to_string()),
+            "drafts" => return Some("drafts".to_string()),
+            "junk" => return Some("junk".to_string()),
+            _ => {}
+        }
+    }
+    None
+}
+
+fn leaf_segment_lower(name: &str) -> String {
+    name.rsplit(['/', '.'])
+        .next()
+        .unwrap_or(name)
+        .trim()
+        .to_ascii_lowercase()
+}
+
+fn infer_folder_role(
+    attrs: &[async_imap::types::NameAttribute<'_>],
+    remote_name: &str,
+    decoded: &str,
+) -> String {
+    let lower_full = remote_name.trim().to_ascii_lowercase();
+    let leaf_remote = leaf_segment_lower(remote_name);
+    let leaf_decoded = leaf_segment_lower(decoded);
+
+    if lower_full == "inbox" || leaf_remote == "inbox" || leaf_decoded == "收件箱" {
+        return "inbox".to_string();
+    }
+
+    // 优先采用 RFC 6154 Special-Use 服务端属性（如 \Trash / \Sent / \Drafts / \Junk）
+    if let Some(role) = infer_role_from_attributes(attrs) {
+        return role;
+    }
+
+    // 无特殊属性时仅按末级文件夹名精确匹配常见标准名称，避免普通归档目录被误判为垃圾箱
+    match (leaf_remote.as_str(), leaf_decoded.as_str()) {
+        ("sent" | "sent items" | "sent messages" | "sent mail", _)
+        | (_, "已发送" | "发件箱" | "已发送邮件") => "sent".to_string(),
+        ("draft" | "drafts", _) | (_, "草稿" | "草稿箱") => "drafts".to_string(),
+        ("trash" | "deleted" | "deleted items" | "deleted messages" | "bin", _)
+        | (_, "已删除" | "已删除邮件" | "废纸篓" | "垃圾箱") => "trash".to_string(),
+        ("junk" | "junk e-mail" | "junk email" | "spam", _)
+        | (_, "垃圾邮件" | "广告邮件") => "junk".to_string(),
+        _ => "custom".to_string(),
     }
 }
 
@@ -842,4 +1005,47 @@ fn decode_imap_utf7(input: &str) -> String {
     }
 
     output
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use async_imap::types::NameAttribute;
+    use std::borrow::Cow;
+
+    #[test]
+    fn infer_folder_role_prefers_special_use_and_avoids_false_trash() {
+        // 普通自定义目录含 trash / deleted 片段不应被误判为垃圾箱
+        assert_eq!(
+            infer_folder_role(&[], "Archive/Trash Archive", "Archive/Trash Archive"),
+            "custom"
+        );
+        assert_eq!(
+            infer_folder_role(&[], "Deleted Projects", "Deleted Projects"),
+            "custom"
+        );
+        // 服务端声明 RFC 6154 \Trash 属性时优先识别为 trash
+        let trash_attr = [NameAttribute::Extension(Cow::Borrowed("\\Trash"))];
+        assert_eq!(
+            infer_folder_role(&trash_attr, "MyCustomBin", "MyCustomBin"),
+            "trash"
+        );
+        // 无属性时仅精确匹配标准名称
+        assert_eq!(infer_folder_role(&[], "Deleted Messages", "已删除"), "trash");
+        assert_eq!(infer_folder_role(&[], "Trash", "Trash"), "trash");
+        assert_eq!(infer_folder_role(&[], "INBOX", "INBOX"), "inbox");
+    }
+
+    #[test]
+    fn move_copy_tracker_prevents_duplicate_copy_on_retry() {
+        let acc = format!("acc-{}", uuid::Uuid::new_v4());
+        assert!(!is_move_copied(&acc, "INBOX", 10, 42, "Archive"));
+        mark_move_copied(&acc, "INBOX", 10, &[42], "Archive");
+        assert!(is_move_copied(&acc, "INBOX", 10, 42, "Archive"));
+        // 不同代次或不同目标文件夹不冲突
+        assert!(!is_move_copied(&acc, "INBOX", 11, 42, "Archive"));
+        assert!(!is_move_copied(&acc, "INBOX", 10, 42, "Trash"));
+        clear_move_copied(&acc, "INBOX", 10, &[42], "Archive");
+        assert!(!is_move_copied(&acc, "INBOX", 10, 42, "Archive"));
+    }
 }

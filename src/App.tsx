@@ -346,6 +346,7 @@ export default function App() {
 
   const detailRequestSeqRef = useRef(0);
   const listRequestSeqRef = useRef(0);
+  const searchRequestSeqRef = useRef(0);
   const viewRef = useRef<ViewTarget>(view);
   viewRef.current = view;
   const searchQueryRef = useRef(searchQuery);
@@ -624,13 +625,26 @@ export default function App() {
     void refreshDrafts();
   }, [refreshDrafts]);
 
+  const isSameViewTarget = (a: ViewTarget, b: ViewTarget): boolean => {
+    if (a.scope !== b.scope) return false;
+    if (a.scope === "folder" && b.scope === "folder") {
+      return a.accountId === b.accountId && a.folderId === b.folderId;
+    }
+    return true;
+  };
+
   const refreshMessages = useCallback(
     async (target: ViewTarget, customLimit?: number): Promise<number> => {
       if (!isTauriRuntime()) return 0;
       const reqSeq = ++listRequestSeqRef.current;
       if (target.scope === "attachments") {
         const atts = await listAllAttachments(200);
-        if (reqSeq !== listRequestSeqRef.current) return 0;
+        if (
+          reqSeq !== listRequestSeqRef.current ||
+          !isSameViewTarget(viewRef.current, target)
+        ) {
+          return 0;
+        }
         setAllAttachments(atts);
         return atts.length;
       }
@@ -649,7 +663,13 @@ export default function App() {
             }
           : { scope: target.scope, limit: effectiveLimit }
       );
-      if (reqSeq !== listRequestSeqRef.current) return 0;
+      if (
+        reqSeq !== listRequestSeqRef.current ||
+        !isSameViewTarget(viewRef.current, target) ||
+        searchQueryRef.current.trim().length > 0
+      ) {
+        return 0;
+      }
       setMessages(list);
       return list.length;
     },
@@ -701,12 +721,14 @@ export default function App() {
   // 防抖执行 FTS5 全文搜索
   useEffect(() => {
     const q = searchQuery.trim();
+    const searchSeq = ++searchRequestSeqRef.current;
+    // 搜索关键词变化时立即清空已勾选项，避免防抖等待期间批量操作作用于旧列表
+    setSelectedIds((prev) => (prev.size > 0 ? new Set() : prev));
     if (!isTauriRuntime() || !q) {
       setSearching(false);
       return;
     }
     setSearching(true);
-    const reqSeq = ++listRequestSeqRef.current;
     const timer = setTimeout(() => {
       void searchMessages(
         q,
@@ -714,15 +736,21 @@ export default function App() {
         100
       )
         .then((res) => {
-          if (reqSeq !== listRequestSeqRef.current) return;
+          // 仅校验独立搜索序号与当前搜索词，不受后台同步刷新 listRequestSeqRef 干扰
+          if (
+            searchSeq !== searchRequestSeqRef.current ||
+            searchQueryRef.current.trim() !== q
+          ) {
+            return;
+          }
           setMessages(res);
         })
         .catch((err) => {
-          if (reqSeq !== listRequestSeqRef.current) return;
+          if (searchSeq !== searchRequestSeqRef.current) return;
           showToast(`搜索失败：${String(err)}`);
         })
         .finally(() => {
-          if (reqSeq === listRequestSeqRef.current) {
+          if (searchSeq === searchRequestSeqRef.current) {
             setSearching(false);
           }
         });
@@ -913,24 +941,46 @@ export default function App() {
   }, [refreshSidebar, loadMessageById]);
 
   const handleToggleSeen = async (id: number, nextSeen: boolean) => {
+    const prevSeen = !nextSeen;
     setMessages((prev) =>
       prev.map((m) => (m.id === id ? { ...m, isSeen: nextSeen } : m))
     );
     setDetail((prev) =>
       prev && prev.id === id ? { ...prev, isSeen: nextSeen } : prev
     );
-    await setMessageSeen(id, nextSeen);
-    void refreshSidebar();
+    try {
+      await setMessageSeen(id, nextSeen);
+      void refreshSidebar();
+    } catch (err) {
+      setMessages((prev) =>
+        prev.map((m) => (m.id === id ? { ...m, isSeen: prevSeen } : m))
+      );
+      setDetail((prev) =>
+        prev && prev.id === id ? { ...prev, isSeen: prevSeen } : prev
+      );
+      showToast(`已读状态同步失败，已恢复原状态：${String(err)}`);
+    }
   };
 
   const handleToggleFlagged = async (id: number, nextFlagged: boolean) => {
+    const prevFlagged = !nextFlagged;
     setMessages((prev) =>
       prev.map((m) => (m.id === id ? { ...m, isFlagged: nextFlagged } : m))
     );
     setDetail((prev) =>
       prev && prev.id === id ? { ...prev, isFlagged: nextFlagged } : prev
     );
-    await setMessageFlagged(id, nextFlagged);
+    try {
+      await setMessageFlagged(id, nextFlagged);
+    } catch (err) {
+      setMessages((prev) =>
+        prev.map((m) => (m.id === id ? { ...m, isFlagged: prevFlagged } : m))
+      );
+      setDetail((prev) =>
+        prev && prev.id === id ? { ...prev, isFlagged: prevFlagged } : prev
+      );
+      showToast(`星标状态同步失败，已恢复原状态：${String(err)}`);
+    }
   };
 
   const handleOpenComposeNew = () => {
@@ -962,14 +1012,28 @@ export default function App() {
 
   const handleLoadOlder = async () => {
     if (view.scope !== "folder" || loadingOlder) return;
+    const originView = view;
     setLoadingOlder(true);
     try {
       const prevCount = messages.length;
       const nextLimit = listLimit + 100;
       setListLimit(nextLimit);
-      const added = await loadOlderMessages(view.folderId, 50);
+      const added = await loadOlderMessages(originView.folderId, 50);
       await refreshSidebar();
-      const latestCount = await refreshMessages(view, nextLimit);
+      // 若等待期间用户已切换至其他文件夹、星标页或搜索模式，不再用旧文件夹数据覆盖当前列表
+      if (
+        !isSameViewTarget(viewRef.current, originView) ||
+        searchQueryRef.current.trim().length > 0
+      ) {
+        return;
+      }
+      const latestCount = await refreshMessages(originView, nextLimit);
+      if (
+        !isSameViewTarget(viewRef.current, originView) ||
+        searchQueryRef.current.trim().length > 0
+      ) {
+        return;
+      }
       if (added > 0) {
         showToast(`已从服务器向前加载 ${added} 封更早邮件`);
       } else if (latestCount > prevCount) {
@@ -984,26 +1048,49 @@ export default function App() {
     }
   };
 
+  const extractPureEmail = (addr: string): string => {
+    const angle = addr.match(/<([^<>]+)>/);
+    return (angle ? angle[1] : addr).trim().toLowerCase();
+  };
+
+  const formatAddressForCompose = (addr: string): string => {
+    const trimmed = addr.trim();
+    const match = trimmed.match(/^(.*)<([^<>]+)>$/);
+    if (!match) return trimmed;
+    const rawName = match[1].trim();
+    const email = match[2].trim();
+    if (!rawName) return email;
+    const alreadyQuoted =
+      rawName.length >= 2 && rawName.startsWith('"') && rawName.endsWith('"');
+    if (!alreadyQuoted && /[,;，；"]/.test(rawName)) {
+      const escaped = rawName.replace(/\\/g, "\\\\").replace(/"/g, '\\"');
+      return `"${escaped}" <${email}>`;
+    }
+    return `${rawName} <${email}>`;
+  };
+
   const handleReply = (d: MessageDetail, replyAll: boolean) => {
     const subj = d.subject.toLowerCase().startsWith("re:")
       ? d.subject
       : `Re: ${d.subject}`;
-    const replyTarget = d.replyTo || d.fromAddr;
+    const replyTarget = formatAddressForCompose(d.replyTo || d.fromAddr);
     const ownEmail =
-      accounts.find((a) => a.id === d.accountId)?.email.toLowerCase() ?? "";
-    const targetLower = replyTarget.toLowerCase();
+      accounts.find((a) => a.id === d.accountId)?.email.trim().toLowerCase() ?? "";
+    const targetEmail = extractPureEmail(replyTarget);
     const ccList = replyAll
-      ? Array.from(
-          new Set(
-            [...d.to, ...d.cc].filter((addr) => {
-              const lower = addr.toLowerCase();
-              return (
-                (!targetLower || !lower.includes(targetLower)) &&
-                (!ownEmail || !lower.includes(ownEmail))
-              );
-            })
-          )
-        ).join(", ")
+      ? (() => {
+          const seenEmails = new Set<string>();
+          if (targetEmail) seenEmails.add(targetEmail);
+          if (ownEmail) seenEmails.add(ownEmail);
+          const list: string[] = [];
+          for (const addr of [...d.to, ...d.cc]) {
+            const pure = extractPureEmail(addr);
+            if (!pure || seenEmails.has(pure)) continue;
+            seenEmails.add(pure);
+            list.push(formatAddressForCompose(addr));
+          }
+          return list.join(", ");
+        })()
       : "";
     setComposeDraft({
       mode: replyAll ? "reply_all" : "reply",
@@ -1106,6 +1193,10 @@ export default function App() {
 
   const handleMarkAllSeen = async () => {
     if (view.scope === "attachments" || view.scope === "drafts") return;
+    if (searching) {
+      showToast("正在检索匹配邮件，请等待检索完成后再操作");
+      return;
+    }
     setBatchBusy(true);
     try {
       // 在搜索或筛选视图下，仅将当前可见结果中的未读邮件标为已读，避免误操作隐藏邮件
@@ -1162,6 +1253,10 @@ export default function App() {
   };
 
   const handleBatchSeen = async (isSeen: boolean) => {
+    if (searching) {
+      showToast("正在检索匹配邮件，请等待检索完成后再操作");
+      return;
+    }
     const visible = new Set(displayedMessages.map((m) => m.id));
     const ids = Array.from(selectedIds).filter((id) => visible.has(id));
     if (ids.length === 0) return;
@@ -1187,6 +1282,10 @@ export default function App() {
   };
 
   const handleBatchMove = async (targetFolderId: number) => {
+    if (searching) {
+      showToast("正在检索匹配邮件，请等待检索完成后再操作");
+      return;
+    }
     const visible = new Set(displayedMessages.map((m) => m.id));
     const ids = Array.from(selectedIds).filter((id) => visible.has(id));
     if (ids.length === 0 || !targetFolderId) return;
@@ -1214,6 +1313,10 @@ export default function App() {
   };
 
   const handleBatchDelete = async () => {
+    if (searching) {
+      showToast("正在检索匹配邮件，请等待检索完成后再操作");
+      return;
+    }
     const visible = new Set(displayedMessages.map((m) => m.id));
     const ids = Array.from(selectedIds).filter((id) => visible.has(id));
     if (ids.length === 0) return;
@@ -1234,12 +1337,14 @@ export default function App() {
       setMultiSelectMode(false);
     } catch (err) {
       const errText = String(err);
-      if (errText.includes("TRASH_NOT_FOUND")) {
-        if (
-          window.confirm(
-            "部分邮箱未识别到「已删除」文件夹，继续操作将从服务器永久删除选中邮件且无法恢复，确定永久删除吗？"
-          )
-        ) {
+      if (
+        errText.includes("TRASH_NOT_FOUND") ||
+        errText.includes("PERMANENT_DELETE_CONFIRM_REQUIRED")
+      ) {
+        const confirmMsg = errText.includes("PERMANENT_DELETE_CONFIRM_REQUIRED")
+          ? "选中的部分或全部邮件位于「已删除」文件夹，继续操作将从服务器永久删除且无法恢复，确定永久删除吗？"
+          : "部分邮箱未识别到「已删除」文件夹，继续操作将从服务器永久删除选中邮件且无法恢复，确定永久删除吗？";
+        if (window.confirm(confirmMsg)) {
           try {
             await batchDeleteMessages(ids, true);
             const idSet = new Set(ids);
@@ -1278,12 +1383,14 @@ export default function App() {
       showToast("邮件已删除并同步到服务器");
     } catch (err) {
       const errText = String(err);
-      if (errText.includes("TRASH_NOT_FOUND")) {
-        if (
-          window.confirm(
-            "未识别到该邮箱的「已删除」文件夹，继续操作将从服务器永久删除此邮件且无法恢复，确定永久删除吗？"
-          )
-        ) {
+      if (
+        errText.includes("TRASH_NOT_FOUND") ||
+        errText.includes("PERMANENT_DELETE_CONFIRM_REQUIRED")
+      ) {
+        const confirmMsg = errText.includes("PERMANENT_DELETE_CONFIRM_REQUIRED")
+          ? "此邮件位于「已删除」文件夹，继续操作将从服务器永久删除且无法恢复，确定永久删除吗？"
+          : "未识别到该邮箱的「已删除」文件夹，继续操作将从服务器永久删除此邮件且无法恢复，确定永久删除吗？";
+        if (window.confirm(confirmMsg)) {
           try {
             await deleteMessage(id, true);
             setMessages((prev) => prev.filter((m) => m.id !== id));

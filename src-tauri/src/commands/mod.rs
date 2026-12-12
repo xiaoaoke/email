@@ -494,17 +494,22 @@ pub async fn update_account(
         )
         .map_err(|e| format!("保存账号配置失败: {e}"))?;
 
-    // 若更换了 IMAP 主机，重置该账号同步代次与游标并清理旧缓存，避免与新服务器 UID 冲突
+    // 若更换了 IMAP 主机，重置该账号同步代次与游标并安全清理旧缓存（不跟随符号链接）
     if imap_host != existing.imap_host {
         let _ = state.db.reset_account_sync_state(&existing.id);
         let account_cache = state.cache_dir.join(&existing.id);
-        if account_cache.exists() {
+        if account_cache.exists() && !is_symlink_or_reparse_point(&account_cache) {
             if let (Ok(base_canon), Ok(target_canon)) = (
                 std::fs::canonicalize(&state.cache_dir),
                 std::fs::canonicalize(&account_cache),
             ) {
                 if target_canon.starts_with(&base_canon) && target_canon != base_canon {
-                    let _ = tokio::fs::remove_dir_all(&target_canon).await;
+                    let dir_to_clean = target_canon.clone();
+                    let _ = tokio::task::spawn_blocking(move || {
+                        remove_dir_contents_best_effort(&dir_to_clean);
+                        let _ = std::fs::remove_dir(&dir_to_clean);
+                    })
+                    .await;
                 }
             }
         }
@@ -559,13 +564,23 @@ pub async fn delete_account(
 
     let account_cache = state.cache_dir.join(&safe_id);
     if account_cache.exists() {
-        if let (Ok(base_canon), Ok(target_canon)) = (
+        if is_symlink_or_reparse_point(&account_cache) {
+            if std::fs::remove_file(&account_cache).is_err() {
+                let _ = std::fs::remove_dir(&account_cache);
+            }
+        } else if let (Ok(base_canon), Ok(target_canon)) = (
             std::fs::canonicalize(&state.cache_dir),
             std::fs::canonicalize(&account_cache),
         ) {
             if target_canon.starts_with(&base_canon) && target_canon != base_canon {
-                if let Err(e) = tokio::fs::remove_dir_all(&target_canon).await {
-                    cleanup_errors.push(format!("清理本地缓存失败: {e}"));
+                let dir_to_clean = target_canon.clone();
+                let _ = tokio::task::spawn_blocking(move || {
+                    remove_dir_contents_best_effort(&dir_to_clean);
+                    let _ = std::fs::remove_dir(&dir_to_clean);
+                })
+                .await;
+                if target_canon.exists() {
+                    cleanup_errors.push("清理本地缓存未完全完成（部分文件可能被占用）".to_string());
                 }
             }
         }
@@ -779,6 +794,9 @@ pub async fn load_older_messages(
     folder_id: i64,
     limit: Option<usize>,
 ) -> Result<usize, String> {
+    let folder_lock = imap::folder_sync_lock(folder_id);
+    let _folder_guard = folder_lock.lock().await;
+
     let folder = state
         .db
         .get_folder(folder_id)
@@ -832,7 +850,7 @@ pub async fn load_older_messages(
 
     let inserted = state
         .db
-        .insert_older_headers(&account.id, folder_id, &older_headers)
+        .insert_older_headers(&account.id, folder_id, folder.uid_validity, &older_headers)
         .map_err(|e| format!("写入历史邮件失败: {e}"))?;
 
     Ok(inserted)
@@ -1014,33 +1032,41 @@ pub async fn set_message_seen(
         .map_err(|e| format!("查询邮件失败: {e}"))?
         .ok_or_else(|| "邮件不存在".to_string())?;
 
+    let (account_id, folder_id, uid) = (meta.0, meta.1, meta.2);
+    let account = state
+        .db
+        .get_account(&account_id)
+        .map_err(|e| format!("查询账号失败: {e}"))?
+        .ok_or_else(|| "所属账号不存在".to_string())?;
+    let folder = state
+        .db
+        .get_folder(folder_id)
+        .map_err(|e| format!("查询文件夹失败: {e}"))?
+        .ok_or_else(|| "所属文件夹不存在".to_string())?;
+
+    let proxy_cfg = proxy::load_proxy_config(&state.db);
+    let credential = oauth::resolve_credential(&state.db, &account, &proxy_cfg)
+        .await
+        .map_err(|e| format!("读取账号凭据失败: {e:#}"))?;
+
+    imap::update_remote_flag(
+        &account,
+        &credential,
+        Some(&proxy_cfg),
+        &folder.remote_name,
+        folder.uid_validity,
+        uid,
+        "\\Seen",
+        is_seen,
+    )
+    .await
+    .map_err(|e| format!("同步已读状态到服务器失败: {e:#}"))?;
+
     state
         .db
         .set_message_seen(message_id, is_seen)
-        .map_err(|e| format!("更新已读状态失败: {e}"))?;
+        .map_err(|e| format!("更新本地已读状态失败: {e}"))?;
 
-    let (account_id, folder_id, uid) = (meta.0, meta.1, meta.2);
-    let proxy_cfg = proxy::load_proxy_config(&state.db);
-    if let (Ok(Some(account)), Ok(Some(folder))) = (
-        state.db.get_account(&account_id),
-        state.db.get_folder(folder_id),
-    ) {
-        if let Ok(credential) = oauth::resolve_credential(&state.db, &account, &proxy_cfg).await {
-            tokio::spawn(async move {
-                let _ = imap::update_remote_flag(
-                    &account,
-                    &credential,
-                    Some(&proxy_cfg),
-                    &folder.remote_name,
-                    folder.uid_validity,
-                    uid,
-                    "\\Seen",
-                    is_seen,
-                )
-                .await;
-            });
-        }
-    }
     Ok(())
 }
 
@@ -1056,33 +1082,41 @@ pub async fn set_message_flagged(
         .map_err(|e| format!("查询邮件失败: {e}"))?
         .ok_or_else(|| "邮件不存在".to_string())?;
 
+    let (account_id, folder_id, uid) = (meta.0, meta.1, meta.2);
+    let account = state
+        .db
+        .get_account(&account_id)
+        .map_err(|e| format!("查询账号失败: {e}"))?
+        .ok_or_else(|| "所属账号不存在".to_string())?;
+    let folder = state
+        .db
+        .get_folder(folder_id)
+        .map_err(|e| format!("查询文件夹失败: {e}"))?
+        .ok_or_else(|| "所属文件夹不存在".to_string())?;
+
+    let proxy_cfg = proxy::load_proxy_config(&state.db);
+    let credential = oauth::resolve_credential(&state.db, &account, &proxy_cfg)
+        .await
+        .map_err(|e| format!("读取账号凭据失败: {e:#}"))?;
+
+    imap::update_remote_flag(
+        &account,
+        &credential,
+        Some(&proxy_cfg),
+        &folder.remote_name,
+        folder.uid_validity,
+        uid,
+        "\\Flagged",
+        is_flagged,
+    )
+    .await
+    .map_err(|e| format!("同步星标状态到服务器失败: {e:#}"))?;
+
     state
         .db
         .set_message_flagged(message_id, is_flagged)
-        .map_err(|e| format!("更新星标状态失败: {e}"))?;
+        .map_err(|e| format!("更新本地星标状态失败: {e}"))?;
 
-    let (account_id, folder_id, uid) = (meta.0, meta.1, meta.2);
-    let proxy_cfg = proxy::load_proxy_config(&state.db);
-    if let (Ok(Some(account)), Ok(Some(folder))) = (
-        state.db.get_account(&account_id),
-        state.db.get_folder(folder_id),
-    ) {
-        if let Ok(credential) = oauth::resolve_credential(&state.db, &account, &proxy_cfg).await {
-            tokio::spawn(async move {
-                let _ = imap::update_remote_flag(
-                    &account,
-                    &credential,
-                    Some(&proxy_cfg),
-                    &folder.remote_name,
-                    folder.uid_validity,
-                    uid,
-                    "\\Flagged",
-                    is_flagged,
-                )
-                .await;
-            });
-        }
-    }
     Ok(())
 }
 
@@ -1251,6 +1285,18 @@ pub fn open_attachment(
         .saved_path
         .ok_or_else(|| "附件尚未缓存到本地".to_string())?;
 
+    if att.size >= 0 {
+        let meta = std::fs::metadata(&path_str)
+            .map_err(|e| format!("读取本地附件缓存失败: {e}"))?;
+        if meta.len() != att.size as u64 {
+            return Err(format!(
+                "本地附件缓存不完整（期望 {} 字节，实际 {} 字节），请重新打开该邮件自动修复后再打开。",
+                att.size,
+                meta.len()
+            ));
+        }
+    }
+
     let ext = std::path::Path::new(&att.filename)
         .extension()
         .and_then(|e| e.to_str())
@@ -1285,6 +1331,19 @@ pub async fn save_attachment_as(
     let source_path = att
         .saved_path
         .ok_or_else(|| "附件尚未缓存到本地".to_string())?;
+
+    if att.size >= 0 {
+        let meta = tokio::fs::metadata(&source_path)
+            .await
+            .map_err(|e| format!("读取本地附件缓存失败: {e}"))?;
+        if meta.len() != att.size as u64 {
+            return Err(format!(
+                "本地附件缓存不完整（期望 {} 字节，实际 {} 字节），请重新打开该邮件自动修复后再保存。",
+                att.size,
+                meta.len()
+            ));
+        }
+    }
 
     tokio::fs::copy(&source_path, &destination_path)
         .await
@@ -1376,42 +1435,61 @@ pub async fn batch_set_seen(
         return Ok(0);
     }
 
-    let ids: Vec<i64> = metas.iter().map(|m| m.0).collect();
-    state
-        .db
-        .set_messages_seen(&ids, is_seen)
-        .map_err(|e| format!("批量更新已读状态失败: {e}"))?;
-
-    // 按 (account_id, folder_id) 分组，在后台异步批量同步到 IMAP 服务器
-    let mut grouped: HashMap<(String, i64), Vec<u32>> = HashMap::new();
-    for (_, aid, fid, uid) in metas {
-        grouped.entry((aid, fid)).or_default().push(uid);
+    // 按 (account_id, folder_id) 分组，先同步到 IMAP 服务器，每组确认成功后再更新本地已读状态
+    let mut grouped: HashMap<(String, i64), Vec<(i64, u32)>> = HashMap::new();
+    for (mid, aid, fid, uid) in metas {
+        grouped.entry((aid, fid)).or_default().push((mid, uid));
     }
     let proxy_cfg = proxy::load_proxy_config(&state.db);
-    for ((aid, fid), uids) in grouped {
-        if let (Ok(Some(account)), Ok(Some(folder))) =
-            (state.db.get_account(&aid), state.db.get_folder(fid))
+    let mut updated_count = 0usize;
+
+    for ((aid, fid), items) in grouped {
+        let account = state
+            .db
+            .get_account(&aid)
+            .map_err(|e| format!("查询账号失败: {e}"))?
+            .ok_or_else(|| "所属账号不存在".to_string())?;
+        let folder = state
+            .db
+            .get_folder(fid)
+            .map_err(|e| format!("查询文件夹失败: {e}"))?
+            .ok_or_else(|| "所属文件夹不存在".to_string())?;
+        let cred = oauth::resolve_credential(&state.db, &account, &proxy_cfg)
+            .await
+            .map_err(|e| {
+                if updated_count > 0 {
+                    format!("已同步 {updated_count} 封，但读取账号 {} 凭据失败: {e:#}", account.email)
+                } else {
+                    format!("读取账号 {} 凭据失败: {e:#}", account.email)
+                }
+            })?;
+        let uids: Vec<u32> = items.iter().map(|(_, u)| *u).collect();
+        if let Err(e) = imap::update_remote_flags_batch(
+            &account,
+            &cred,
+            Some(&proxy_cfg),
+            &folder.remote_name,
+            folder.uid_validity,
+            &uids,
+            "\\Seen",
+            is_seen,
+        )
+        .await
         {
-            if let Ok(cred) = oauth::resolve_credential(&state.db, &account, &proxy_cfg).await {
-                let proxy_clone = proxy_cfg.clone();
-                tokio::spawn(async move {
-                    let _ = imap::update_remote_flags_batch(
-                        &account,
-                        &cred,
-                        Some(&proxy_clone),
-                        &folder.remote_name,
-                        folder.uid_validity,
-                        &uids,
-                        "\\Seen",
-                        is_seen,
-                    )
-                    .await;
-                });
+            if updated_count > 0 {
+                return Err(format!("已同步 {updated_count} 封，但其余文件夹同步失败: {e:#}"));
             }
+            return Err(format!("批量同步已读状态到服务器失败: {e:#}"));
         }
+        let group_ids: Vec<i64> = items.into_iter().map(|(mid, _)| mid).collect();
+        state
+            .db
+            .set_messages_seen(&group_ids, is_seen)
+            .map_err(|e| format!("更新本地已读状态失败: {e}"))?;
+        updated_count += group_ids.len();
     }
 
-    Ok(ids.len())
+    Ok(updated_count)
 }
 
 #[tauri::command]
@@ -1640,6 +1718,8 @@ pub fn delete_draft(state: State<'_, AppState>, draft_id: String) -> Result<(), 
 pub struct CacheStats {
     pub total_bytes: u64,
     pub file_count: u64,
+    pub remaining_bytes: u64,
+    pub remaining_file_count: u64,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -1718,13 +1798,37 @@ pub fn list_contacts(
         .map_err(|e| format!("查询历史联系人失败: {e}"))
 }
 
+fn is_symlink_or_reparse_point(path: &std::path::Path) -> bool {
+    let Ok(meta) = std::fs::symlink_metadata(path) else {
+        return false;
+    };
+    if meta.file_type().is_symlink() {
+        return true;
+    }
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+        if (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+            return true;
+        }
+    }
+    false
+}
+
 fn dir_stats_recursive(dir: &std::path::Path) -> (u64, u64) {
     let mut total_bytes = 0u64;
     let mut file_count = 0u64;
+    if is_symlink_or_reparse_point(dir) {
+        return (0, 0);
+    }
     if let Ok(entries) = std::fs::read_dir(dir) {
         for entry in entries.flatten() {
             let path = entry.path();
-            if let Ok(meta) = entry.metadata() {
+            if is_symlink_or_reparse_point(&path) {
+                continue;
+            }
+            if let Ok(meta) = std::fs::symlink_metadata(&path) {
                 if meta.is_file() {
                     total_bytes = total_bytes.saturating_add(meta.len());
                     file_count = file_count.saturating_add(1);
@@ -1745,32 +1849,58 @@ pub fn get_cache_stats(state: State<'_, AppState>) -> Result<CacheStats, String>
     Ok(CacheStats {
         total_bytes,
         file_count,
+        remaining_bytes: total_bytes,
+        remaining_file_count: file_count,
     })
+}
+
+fn remove_dir_contents_best_effort(dir: &std::path::Path) {
+    if is_symlink_or_reparse_point(dir) {
+        return;
+    }
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let p = entry.path();
+        // 遇到符号链接或 Windows 目录联接（Junction），仅移除链接本身，绝不递归进入外部目标目录
+        if is_symlink_or_reparse_point(&p) {
+            if std::fs::remove_file(&p).is_err() {
+                let _ = std::fs::remove_dir(&p);
+            }
+            continue;
+        }
+        let Ok(ft) = entry.file_type() else {
+            continue;
+        };
+        if ft.is_dir() {
+            remove_dir_contents_best_effort(&p);
+            let _ = std::fs::remove_dir(&p);
+        } else {
+            let _ = std::fs::remove_file(&p);
+        }
+    }
 }
 
 #[tauri::command]
 pub async fn clear_local_cache(state: State<'_, AppState>) -> Result<CacheStats, String> {
     let before = dir_stats_recursive(&state.cache_dir);
     if state.cache_dir.exists() {
-        let mut rd = tokio::fs::read_dir(&state.cache_dir)
+        let cache_dir = state.cache_dir.clone();
+        tokio::task::spawn_blocking(move || remove_dir_contents_best_effort(&cache_dir))
             .await
-            .map_err(|e| format!("读取缓存目录失败: {e}"))?;
-        while let Ok(Some(entry)) = rd.next_entry().await {
-            let p = entry.path();
-            if p.is_dir() {
-                let _ = tokio::fs::remove_dir_all(&p).await;
-            } else {
-                let _ = tokio::fs::remove_file(&p).await;
-            }
-        }
+            .map_err(|e| format!("清理缓存目录异常: {e}"))?;
     }
+    let after = dir_stats_recursive(&state.cache_dir);
     state
         .db
         .clear_body_cache_records()
         .map_err(|e| format!("重置本地缓存索引失败: {e}"))?;
     Ok(CacheStats {
-        total_bytes: before.0,
-        file_count: before.1,
+        total_bytes: before.0.saturating_sub(after.0),
+        file_count: before.1.saturating_sub(after.1),
+        remaining_bytes: after.0,
+        remaining_file_count: after.1,
     })
 }
 
@@ -1906,6 +2036,8 @@ pub struct ExportedAccountItem {
     pub smtp_port: u16,
     pub use_ssl: bool,
     pub credential: String,
+    #[serde(default)]
+    pub missing_credential: bool,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -1914,8 +2046,12 @@ pub struct ExportedConfigBundle {
     pub version: String,
     pub exported_at: i64,
     pub accounts: Vec<ExportedAccountItem>,
-    pub proxy: proxy::ProxyConfig,
-    pub oauth: oauth::OAuthClientSettings,
+    #[serde(default)]
+    pub proxy: Option<proxy::ProxyConfig>,
+    #[serde(default)]
+    pub oauth: Option<oauth::OAuthClientSettings>,
+    #[serde(default)]
+    pub missing_credential_emails: Vec<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -1923,6 +2059,9 @@ pub struct ExportedConfigBundle {
 pub struct ImportConfigSummary {
     pub imported_count: usize,
     pub skipped_count: usize,
+    pub need_reauth_emails: Vec<String>,
+    pub proxy_updated: bool,
+    pub oauth_updated: bool,
 }
 
 #[tauri::command]
@@ -1932,8 +2071,15 @@ pub fn export_config_bundle(state: State<'_, AppState>) -> Result<ExportedConfig
         .list_accounts()
         .map_err(|e| format!("读取账号列表失败: {e}"))?;
     let mut exported = Vec::with_capacity(accounts.len());
+    let mut missing_credential_emails = Vec::new();
     for acc in accounts {
-        let credential = keyring::get_password(&acc.id).unwrap_or_default();
+        let (credential, missing_credential) = match keyring::get_password(&acc.id) {
+            Ok(secret) if !secret.trim().is_empty() => (secret, false),
+            _ => {
+                missing_credential_emails.push(acc.email.clone());
+                (String::new(), true)
+            }
+        };
         exported.push(ExportedAccountItem {
             email: acc.email,
             display_name: acc.display_name,
@@ -1945,6 +2091,7 @@ pub fn export_config_bundle(state: State<'_, AppState>) -> Result<ExportedConfig
             smtp_port: acc.smtp_port,
             use_ssl: acc.use_ssl,
             credential,
+            missing_credential,
         });
     }
     let now_ts = SystemTime::now()
@@ -1955,8 +2102,9 @@ pub fn export_config_bundle(state: State<'_, AppState>) -> Result<ExportedConfig
         version: env!("CARGO_PKG_VERSION").to_string(),
         exported_at: now_ts,
         accounts: exported,
-        proxy: proxy::load_proxy_config(&state.db),
-        oauth: oauth::load_oauth_settings(&state.db),
+        proxy: Some(proxy::load_proxy_config(&state.db)),
+        oauth: Some(oauth::load_oauth_settings(&state.db)),
+        missing_credential_emails,
     })
 }
 
@@ -1966,10 +2114,11 @@ pub async fn import_config_bundle(
     state: State<'_, AppState>,
     bundle: ExportedConfigBundle,
 ) -> Result<ImportConfigSummary, String> {
-    proxy::save_proxy_config(&state.db, &bundle.proxy)
-        .map_err(|e| format!("恢复代理配置失败: {e:#}"))?;
-    oauth::save_oauth_settings(&state.db, &bundle.oauth)
-        .map_err(|e| format!("恢复 OAuth 配置失败: {e:#}"))?;
+    // 1. 先完整校验备份中提供的代理配置，校验失败时直接中止，零副作用
+    if let Some(ref proxy_cfg) = bundle.proxy {
+        proxy::validate_proxy_config(proxy_cfg)
+            .map_err(|e| format!("备份文件中的代理配置无效，已中止导入: {e:#}"))?;
+    }
 
     let existing_emails: std::collections::HashSet<String> = state
         .db
@@ -1986,14 +2135,18 @@ pub async fn import_config_bundle(
 
     let mut imported_count = 0usize;
     let mut skipped_count = 0usize;
+    let mut need_reauth_emails = Vec::new();
+    let mut seen_in_batch: std::collections::HashSet<String> = std::collections::HashSet::new();
 
+    // 2. 先逐个导入账号，避免中途失败时已经篡改现有全局代理/OAuth 配置
     for item in bundle.accounts {
         let email = item.email.trim().to_string();
+        let email_lower = email.to_ascii_lowercase();
         if email.is_empty() || item.imap_host.trim().is_empty() || item.smtp_host.trim().is_empty() {
             skipped_count += 1;
             continue;
         }
-        if existing_emails.contains(&email.to_ascii_lowercase()) {
+        if existing_emails.contains(&email_lower) || !seen_in_batch.insert(email_lower) {
             skipped_count += 1;
             continue;
         }
@@ -2005,7 +2158,7 @@ pub async fn import_config_bundle(
         };
         let account = Account {
             id: account_id.clone(),
-            email,
+            email: email.clone(),
             display_name,
             provider_id: if item.provider_id.trim().is_empty() {
                 "custom".to_string()
@@ -2021,27 +2174,62 @@ pub async fn import_config_bundle(
             imap_port: item.imap_port,
             smtp_host: item.smtp_host.trim().to_string(),
             smtp_port: item.smtp_port,
-            use_ssl: item.use_ssl,
+            // 导入账号同样强制启用 TLS/STARTTLS，禁止明文投递凭据与邮件
+            use_ssl: true,
             sort_order: 0,
             created_at: now_ts,
         };
-        if !item.credential.is_empty() {
-            keyring::save_password(&account_id, &item.credential)
-                .map_err(|e| format!("写入账号 {} 凭据失败: {e:#}", account.email))?;
+        let has_credential = !item.credential.trim().is_empty();
+        if has_credential {
+            keyring::save_password(&account_id, &item.credential).map_err(|e| {
+                format!(
+                    "写入账号 {} 凭据失败（此前已成功导入 {} 个账号，全局代理与 OAuth 配置未改动）: {e:#}",
+                    account.email, imported_count
+                )
+            })?;
+        } else {
+            need_reauth_emails.push(email.clone());
         }
         if let Err(e) = state.db.insert_account(&account) {
-            let _ = keyring::delete_password(&account_id);
-            return Err(format!("导入账号 {} 失败: {e}", account.email));
+            if has_credential {
+                let _ = keyring::delete_password(&account_id);
+            }
+            return Err(format!(
+                "导入账号 {} 失败（此前已成功导入 {} 个账号，全局代理与 OAuth 配置未改动）: {e}",
+                account.email, imported_count
+            ));
         }
-        state
-            .idle_manager
-            .start_for_account(app.clone(), account_id);
+        if has_credential {
+            state
+                .idle_manager
+                .start_for_account(app.clone(), account_id);
+        }
         imported_count += 1;
+    }
+
+    // 3. 仅当备份中明确包含 proxy / oauth 字段时才更新，缺失字段保持现有配置不变
+    let mut proxy_updated = false;
+    if let Some(ref proxy_cfg) = bundle.proxy {
+        proxy::save_proxy_config(&state.db, proxy_cfg).map_err(|e| {
+            format!("账号已导入 {} 个，但恢复代理配置失败: {e:#}", imported_count)
+        })?;
+        proxy_updated = true;
+    }
+
+    let mut oauth_updated = false;
+    if let Some(ref oauth_cfg) = bundle.oauth {
+        oauth::save_oauth_settings(&state.db, oauth_cfg).map_err(|e| {
+            format!("账号已导入 {} 个，但恢复 OAuth 配置失败: {e:#}", imported_count)
+        })?;
+        oauth_updated = true;
     }
 
     Ok(ImportConfigSummary {
         imported_count,
         skipped_count,
+        need_reauth_emails,
+        proxy_updated,
+        oauth_updated,
     })
 }
 
@@ -2063,4 +2251,57 @@ pub async fn read_text_file(path: String) -> Result<String, String> {
     tokio::fs::read_to_string(&path)
         .await
         .map_err(|e| format!("读取文件内容失败: {e}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn remove_dir_contents_does_not_follow_junction_or_symlink() {
+        let root = std::env::temp_dir().join(format!("juyou_cache_sym_{}", Uuid::new_v4()));
+        let cache_dir = root.join("cache");
+        let outside_dir = root.join("outside_secret");
+        std::fs::create_dir_all(&cache_dir).unwrap();
+        std::fs::create_dir_all(&outside_dir).unwrap();
+
+        let outside_file = outside_dir.join("keep.txt");
+        std::fs::write(&outside_file, b"important").unwrap();
+        let cache_file = cache_dir.join("temp.eml");
+        std::fs::write(&cache_file, b"cached").unwrap();
+
+        let link_path = cache_dir.join("escape_link");
+        #[cfg(target_os = "windows")]
+        {
+            let status = std::process::Command::new("cmd")
+                .args([
+                    "/C",
+                    "mklink",
+                    "/J",
+                    &link_path.to_string_lossy(),
+                    &outside_dir.to_string_lossy(),
+                ])
+                .status()
+                .unwrap();
+            assert!(status.success(), "创建测试 Junction 失败");
+        }
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&outside_dir, &link_path).unwrap();
+        }
+
+        // 统计不应把外部目录计入缓存
+        let (bytes, files) = dir_stats_recursive(&cache_dir);
+        assert_eq!(files, 1);
+        assert_eq!(bytes, 6);
+
+        // 清理缓存后：内部文件被删除，链接本身被移除，外部目录及文件完好无损
+        remove_dir_contents_best_effort(&cache_dir);
+        assert!(!cache_file.exists());
+        assert!(!link_path.exists());
+        assert!(outside_file.exists());
+        assert_eq!(std::fs::read(&outside_file).unwrap(), b"important");
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
 }

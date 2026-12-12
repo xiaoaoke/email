@@ -10,7 +10,7 @@
 
 基于 **Tauri 2.0 + Rust + React + TypeScript + SQLite** 构建，原生编译期 LTO 瘦身，中文安装向导仅 **~3.05 MB**（免安装绿色单文件仅 **~7.57 MB**），零云端服务器中转，所有邮箱凭据与 OAuth 密钥均加密存储于操作系统凭据库，适合日常高频多账号办公与个人隐私收发。
 
-> 最新版本：**[v0.3.5 Releases 下载](https://github.com/xiaoaoke/email/releases/tag/v0.3.5)**（提供 Windows 64 位中文安装向导 `.exe`、`.msi` 与免安装绿色便携版）
+> 最新版本：**[v0.3.6 Releases 下载](https://github.com/xiaoaoke/email/releases/tag/v0.3.6)**（提供 Windows 64 位中文安装向导 `.exe`、`.msi` 与免安装绿色便携版）
 
 ---
 
@@ -145,14 +145,15 @@ cd src-tauri; cargo test
 npm run tauri build
 ```
 打包产物位于：
-- NSIS 中文安装向导：`src-tauri/target/release/bundle/nsis/聚邮_0.3.5_x64-setup.exe`
-- MSI 中文安装包：`src-tauri/target/release/bundle/msi/聚邮_0.3.5_x64_zh-CN.msi`
+- NSIS 中文安装向导：`src-tauri/target/release/bundle/nsis/聚邮_0.3.6_x64-setup.exe`
+- MSI 中文安装包：`src-tauri/target/release/bundle/msi/聚邮_0.3.6_x64_zh-CN.msi`
 - 独立绿色可执行文件：`src-tauri/target/release/email-client.exe`
 
 ---
 
 ## 版本更新记录
 
+- **v0.3.6**：全面稳定性与安全加固——RFC 6154 特殊文件夹属性优先识别与永久删除统一二次确认；历史回填代次校验防旧代次混入；移动失败重试防重复副本；草稿并发保存隔离、防丢字与切换发件账号自动替换签名；全部回复精确邮箱去重与带逗号显示名支持；残缺附件自动原子修复与导出长度校验；搜索防抖期拦截误操作与同步交错不卡检索；代理空地址严格拦截与 HTTPS 代理 TLS 握手；导入账号强制 TLS 发信、按账号签名随备份恢复；缓存清理防符号链接越界与真实残留统计；新增 11 项 Rust 回归测试与 13 项 Edge E2E 测试全部通过。
 - **v0.3.5**：全面更换为全新多账户叠层信封品牌图标（`mail-logo.svg`），同步更新应用图标、系统托盘、任务栏、自定义标题栏与安装包。
 - **v0.3.4**：全新自定义无边框标题栏与纯中文品牌名「聚邮」；开启 Rust LTO 编译期极致瘦身（体积直降 64%）；支持点击新邮件弹窗直达对应邮件；富媒体工具栏固定置顶；修复「已发送」异步归档漏显示与偶发不提醒。
 - **v0.3.3**：多账号后台长连接防限流优化（多账号错峰、退避重连、可自定义后台检查频率）；修复新邮件弹窗关闭按钮无响应问题。

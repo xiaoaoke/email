@@ -23,6 +23,7 @@ import {
   getCacheStats,
   getNetworkOAuthSettings,
   importConfigBundle,
+  listAccounts,
   readTextFile,
   saveAppPreferences,
   saveNetworkOAuthSettings,
@@ -160,20 +161,37 @@ export default function SettingsModal({
     setExportingBackup(true);
     try {
       const bundle = await exportConfigBundle();
+      const accountSignaturesByEmail: Record<string, string> = {};
+      for (const acc of accounts) {
+        const sig = accountSigsDraft[acc.id];
+        if (typeof sig === "string" && sig.trim().length > 0) {
+          accountSignaturesByEmail[acc.email.toLowerCase()] = sig;
+        }
+      }
       const fullPayload = {
         ...bundle,
         mailSignature: signatureDraft,
+        accountSignaturesByEmail,
       };
       const plainJson = JSON.stringify(fullPayload, null, 2);
       const output = pwd
         ? await encryptBackupText(plainJson, pwd)
         : plainJson;
       await writeTextFile(dest, output);
-      onSaved(
-        pwd
-          ? `已加密导出 ${bundle.accounts.length} 个账号及全部配置至 ${dest}`
-          : `已导出 ${bundle.accounts.length} 个账号及全部配置至 ${dest}`
-      );
+      const missing = bundle.missingCredentialEmails ?? [];
+      if (missing.length > 0) {
+        const warnText = `备份已保存至 ${dest}，但以下 ${missing.length} 个账号未能读取到系统凭据（换机导入后需重新填写授权码或重新授权）：\n${missing.join("、")}`;
+        setErrorMsg(warnText);
+        onSaved(
+          `已导出 ${bundle.accounts.length} 个账号（注意：${missing.length} 个账号缺少凭据）`
+        );
+      } else {
+        onSaved(
+          pwd
+            ? `已加密导出 ${bundle.accounts.length} 个账号及全部配置至 ${dest}`
+            : `已导出 ${bundle.accounts.length} 个账号及全部配置至 ${dest}`
+        );
+      }
     } catch (err) {
       setErrorMsg(`导出配置失败：${String(err)}`);
     } finally {
@@ -207,40 +225,65 @@ export default function SettingsModal({
         plainJson = await decryptBackupEnvelope(parsedUnknown, pwd);
       }
 
-      const data = JSON.parse(plainJson) as ExportedConfigBundle & {
+      const data = JSON.parse(plainJson) as Partial<ExportedConfigBundle> & {
         mailSignature?: string;
+        accountSignaturesByEmail?: Record<string, string>;
       };
       if (!data || !Array.isArray(data.accounts)) {
         throw new Error("备份文件格式无效，缺少 accounts 字段");
       }
 
+      // 仅传递备份文件中实际存在的 proxy / oauth 字段，绝不为空缺字段补默认值覆盖现有配置
       const summary = await importConfigBundle({
         version: data.version || "0.3.0",
         exportedAt: data.exportedAt || 0,
         accounts: data.accounts,
-        proxy: data.proxy ?? { enabled: false, url: "" },
-        oauth: data.oauth ?? {
-          googleClientId: "",
-          googleClientSecret: "",
-          microsoftClientId: "",
-        },
+        proxy: data.proxy,
+        oauth: data.oauth,
       });
       if (typeof data.mailSignature === "string") {
         setSignatureDraft(data.mailSignature);
         onChangeMailSignature(data.mailSignature);
       }
-      if (data.proxy) {
+      if (
+        data.accountSignaturesByEmail &&
+        typeof data.accountSignaturesByEmail === "object"
+      ) {
+        try {
+          const latestAccounts = await listAccounts();
+          const mergedSigs: Record<string, string> = { ...accountSigsDraft };
+          for (const acc of latestAccounts) {
+            const sig =
+              data.accountSignaturesByEmail[acc.email.toLowerCase()] ??
+              data.accountSignaturesByEmail[acc.email];
+            if (typeof sig === "string" && sig.trim().length > 0) {
+              mergedSigs[acc.id] = sig;
+            }
+          }
+          setAccountSigsDraft(mergedSigs);
+          onChangeAccountSignatures(mergedSigs);
+        } catch {
+          // 忽略签名映射失败
+        }
+      }
+      if (summary.proxyUpdated && data.proxy) {
         setProxyEnabled(data.proxy.enabled);
         setProxyUrl(data.proxy.url || "http://127.0.0.1:7890");
       }
-      if (data.oauth) {
+      if (summary.oauthUpdated && data.oauth) {
         setMsClientId(data.oauth.microsoftClientId || "");
         setGoogleClientId(data.oauth.googleClientId || "");
         setGoogleClientSecret(data.oauth.googleClientSecret || "");
       }
       onImported?.();
+      const reauthList = summary.needReauthEmails ?? [];
+      if (reauthList.length > 0) {
+        setErrorMsg(
+          `以下 ${reauthList.length} 个已导入账号缺少凭据，请在左侧点击编辑账号补充授权码或重新授权：${reauthList.join("、")}`
+        );
+      }
       onSaved(
-        `导入完成：新增 ${summary.importedCount} 个账号${summary.skippedCount > 0 ? `，跳过已存在/无效 ${summary.skippedCount} 个` : ""}`
+        `导入完成：新增 ${summary.importedCount} 个账号${summary.skippedCount > 0 ? `，跳过已存在/无效 ${summary.skippedCount} 个` : ""}${reauthList.length > 0 ? `（其中 ${reauthList.length} 个需重新授权）` : ""}`
       );
     } catch (err) {
       setErrorMsg(`导入配置失败：${String(err)}`);
@@ -260,11 +303,24 @@ export default function SettingsModal({
     setClearingCache(true);
     setErrorMsg(null);
     try {
-      const freed = await clearLocalCache();
-      setCacheStats({ totalBytes: 0, fileCount: 0 });
-      onSaved(
-        `已清理 ${freed.fileCount} 个缓存文件，释放 ${formatCacheSize(freed.totalBytes)}`
-      );
+      const res = await clearLocalCache();
+      const remBytes = res.remainingBytes ?? 0;
+      const remFiles = res.remainingFileCount ?? 0;
+      setCacheStats({
+        totalBytes: remBytes,
+        fileCount: remFiles,
+        remainingBytes: remBytes,
+        remainingFileCount: remFiles,
+      });
+      if (remFiles > 0) {
+        setErrorMsg(
+          `已清理 ${res.fileCount} 个文件（释放 ${formatCacheSize(res.totalBytes)}），但仍有 ${remFiles} 个文件（${formatCacheSize(remBytes)}）被系统或其他程序占用未能删除，请关闭已打开的附件后重试。`
+        );
+      } else {
+        onSaved(
+          `已清理 ${res.fileCount} 个缓存文件，释放 ${formatCacheSize(res.totalBytes)}`
+        );
+      }
     } catch (err) {
       setErrorMsg(`清理缓存失败：${String(err)}`);
     } finally {
@@ -275,12 +331,17 @@ export default function SettingsModal({
   const handleSave = async (e: React.FormEvent) => {
     e.preventDefault();
     setErrorMsg(null);
+    const trimmedProxyUrl = proxyUrl.trim();
+    if (proxyEnabled && !trimmedProxyUrl) {
+      setErrorMsg("已启用本地代理，请填写有效的代理地址（例如 http://127.0.0.1:7890）或关闭代理开关");
+      return;
+    }
     setSaving(true);
     try {
       const payload: NetworkOAuthSettings = {
         proxy: {
           enabled: proxyEnabled,
-          url: proxyUrl.trim(),
+          url: trimmedProxyUrl,
         },
         oauth: {
           microsoftClientId: msClientId.trim(),

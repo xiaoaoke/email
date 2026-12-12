@@ -165,10 +165,55 @@ function AddressAutocompleteInput({
 }
 
 function splitAddresses(raw: string): string[] {
-  return raw
-    .split(/[,;，；\n]+/)
-    .map((s) => s.trim())
-    .filter(Boolean);
+  const result: string[] = [];
+  let current = "";
+  let inQuotes = false;
+  let escaped = false;
+  let angleDepth = 0;
+
+  for (let i = 0; i < raw.length; i++) {
+    const ch = raw[i];
+    if (escaped) {
+      current += ch;
+      escaped = false;
+      continue;
+    }
+    if (ch === "\\" && inQuotes) {
+      current += ch;
+      escaped = true;
+      continue;
+    }
+    if (ch === '"') {
+      inQuotes = !inQuotes;
+      current += ch;
+      continue;
+    }
+    if (!inQuotes) {
+      if (ch === "<") {
+        angleDepth += 1;
+        current += ch;
+        continue;
+      }
+      if (ch === ">" && angleDepth > 0) {
+        angleDepth -= 1;
+        current += ch;
+        continue;
+      }
+      if (
+        angleDepth === 0 &&
+        (ch === "," || ch === ";" || ch === "，" || ch === "；" || ch === "\n")
+      ) {
+        const trimmed = current.trim();
+        if (trimmed) result.push(trimmed);
+        current = "";
+        continue;
+      }
+    }
+    current += ch;
+  }
+  const tail = current.trim();
+  if (tail) result.push(tail);
+  return result;
 }
 
 function fileBasename(path: string): string {
@@ -215,6 +260,22 @@ export default function ComposeModal({
   const accountsRef = useRef<Account[]>(accounts);
   accountsRef.current = accounts;
   const savedSnapshotRef = useRef("");
+  const sessionSeqRef = useRef(0);
+  const toRef = useRef(to);
+  toRef.current = to;
+  const ccRef = useRef(cc);
+  ccRef.current = cc;
+  const bccRef = useRef(bcc);
+  bccRef.current = bcc;
+  const subjectRef = useRef(subject);
+  subjectRef.current = subject;
+  const attachmentsRef = useRef(attachments);
+  attachmentsRef.current = attachments;
+
+  const resolveAccountSignature = (accId: string): string => {
+    const perAccSig = accountSignatures?.[accId]?.trim();
+    return perAccSig || mailSignature.trim();
+  };
 
   const buildSnapshot = (
     curTo: string,
@@ -235,6 +296,19 @@ export default function ComposeModal({
 
   const handleRequestClose = () => {
     if (sending) return;
+    if (savingDraft) {
+      if (
+        !window.confirm(
+          "草稿正在保存中，现在关闭可能导致最新修改未保存，确定关闭吗？"
+        )
+      ) {
+        return;
+      }
+      sessionSeqRef.current += 1;
+      setSavingDraft(false);
+      onClose();
+      return;
+    }
     const curPlain = editorRef.current?.innerText ?? "";
     const curSnap = buildSnapshot(to, cc, bcc, subject, curPlain, attachments);
     const hasContent =
@@ -248,11 +322,54 @@ export default function ComposeModal({
         return;
       }
     }
+    sessionSeqRef.current += 1;
+    setSavingDraft(false);
     onClose();
+  };
+
+  const handleChangeAccount = (nextAccountId: string) => {
+    const prevSig = resolveAccountSignature(accountId);
+    const nextSig = resolveAccountSignature(nextAccountId);
+    setAccountId(nextAccountId);
+    if (prevSig === nextSig || !editorRef.current) return;
+
+    const curText = editorRef.current.innerText ?? "";
+    const normalized = curText.replace(/\r\n/g, "\n");
+    if (prevSig) {
+      const markerWithBlank = `\n\n--\n${prevSig}`;
+      const markerCompact = `--\n${prevSig}`;
+      const trimmedEnd = normalized.trimEnd();
+      if (trimmedEnd.endsWith(markerWithBlank)) {
+        const bodyPart = trimmedEnd.slice(0, trimmedEnd.length - markerWithBlank.length);
+        editorRef.current.innerText = nextSig
+          ? `${bodyPart}\n\n--\n${nextSig}`
+          : bodyPart;
+        return;
+      }
+      if (trimmedEnd.endsWith(markerCompact)) {
+        const bodyPart = trimmedEnd
+          .slice(0, trimmedEnd.length - markerCompact.length)
+          .replace(/\n+$/, "");
+        editorRef.current.innerText = nextSig
+          ? bodyPart
+            ? `${bodyPart}\n\n--\n${nextSig}`
+            : `\n\n--\n${nextSig}`
+          : bodyPart;
+        return;
+      }
+    }
+    if (nextSig && !normalized.includes("\n--\n") && !normalized.startsWith("--\n")) {
+      const base = normalized.trimEnd();
+      editorRef.current.innerText = base
+        ? `${base}\n\n--\n${nextSig}`
+        : `\n\n--\n${nextSig}`;
+    }
   };
 
   // 仅在打开弹窗或切换草稿时初始化表单，绝不因后台新邮件刷新 accounts 数组而清空正在编写的内容
   useEffect(() => {
+    sessionSeqRef.current += 1;
+    setSavingDraft(false);
     if (!open) return;
     const defaultAcc = draft?.accountId || accountsRef.current[0]?.id || "";
     setActiveDraftId(draft?.draftId ?? null);
@@ -355,6 +472,23 @@ export default function ComposeModal({
   };
 
   const handleSaveDraft = async () => {
+    const reqSession = sessionSeqRef.current;
+    const reqTo = to;
+    const reqCc = cc;
+    const reqBcc = bcc;
+    const reqSubject = subject;
+    const reqAttachments = [...attachments];
+    const reqHtml = editorRef.current?.innerHTML ?? "";
+    const reqPlain = editorRef.current?.innerText ?? "";
+    const reqSnap = buildSnapshot(
+      reqTo,
+      reqCc,
+      reqBcc,
+      reqSubject,
+      reqPlain,
+      reqAttachments
+    );
+
     setErrorMsg(null);
     setDraftNotice(null);
     setSavingDraft(true);
@@ -363,13 +497,13 @@ export default function ComposeModal({
         id: activeDraftId,
         accountId,
         mode: draft?.mode ?? "new",
-        toText: to,
-        ccText: cc,
-        bccText: bcc,
-        subject,
-        bodyHtml: editorRef.current?.innerHTML ?? "",
-        bodyPlain: editorRef.current?.innerText ?? "",
-        attachments,
+        toText: reqTo,
+        ccText: reqCc,
+        bccText: reqBcc,
+        subject: reqSubject,
+        bodyHtml: reqHtml,
+        bodyPlain: reqPlain,
+        attachments: reqAttachments,
         quotedHtml: includeQuote ? (draft?.quotedHtml ?? null) : null,
         quotedPlain: includeQuote ? (draft?.quotedPlain ?? null) : null,
         quotedMetaJson:
@@ -379,21 +513,35 @@ export default function ComposeModal({
         inReplyTo: draft?.inReplyTo ?? null,
         referencesHeader: draft?.references ?? null,
       });
-      setActiveDraftId(saved.id);
-      savedSnapshotRef.current = buildSnapshot(
-        to,
-        cc,
-        bcc,
-        subject,
-        editorRef.current?.innerText ?? "",
-        attachments
-      );
-      setDraftNotice("草稿已保存到本地草稿箱");
       onDraftChanged?.();
+      // 若保存期间已关闭窗口或切换至另一封草稿，严禁覆盖当前草稿 ID 与快照
+      if (reqSession !== sessionSeqRef.current) {
+        return;
+      }
+      setActiveDraftId(saved.id);
+      // 快照严格记录实际提交保存的内容，避免保存期间新增输入被误判为已保存
+      savedSnapshotRef.current = reqSnap;
+      const latestSnap = buildSnapshot(
+        toRef.current,
+        ccRef.current,
+        bccRef.current,
+        subjectRef.current,
+        editorRef.current?.innerText ?? "",
+        attachmentsRef.current
+      );
+      setDraftNotice(
+        latestSnap === reqSnap
+          ? "草稿已保存到本地草稿箱"
+          : "草稿已保存（保存期间有新增修改，关闭前请再次点击存草稿）"
+      );
     } catch (err) {
-      setErrorMsg(`保存草稿失败：${String(err)}`);
+      if (reqSession === sessionSeqRef.current) {
+        setErrorMsg(`保存草稿失败：${String(err)}`);
+      }
     } finally {
-      setSavingDraft(false);
+      if (reqSession === sessionSeqRef.current) {
+        setSavingDraft(false);
+      }
     }
   };
 
@@ -536,7 +684,7 @@ export default function ComposeModal({
             <select
               id="compose-from"
               value={accountId}
-              onChange={(e) => setAccountId(e.target.value)}
+              onChange={(e) => handleChangeAccount(e.target.value)}
               className="flex-1 bg-transparent text-sm text-slate-900 outline-none"
             >
               {accounts.map((acc) => (

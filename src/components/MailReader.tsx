@@ -266,21 +266,7 @@ export default function MailReader({
 
             <button
               type="button"
-              onClick={() => {
-                const currentFolder = accountFolders.find(
-                  (f) => f.id === detail.folderId
-                );
-                if (currentFolder?.role === "trash") {
-                  if (
-                    !window.confirm(
-                      "该邮件已在「已删除」文件夹中，彻底删除后将无法恢复，是否继续？"
-                    )
-                  ) {
-                    return;
-                  }
-                }
-                onDelete(detail.id);
-              }}
+              onClick={() => onDelete(detail.id)}
               aria-label="删除邮件"
               title="删除邮件"
               className="cursor-pointer rounded-md p-2 text-slate-500 transition hover:bg-rose-50 hover:text-rose-600 focus-visible:outline-2 focus-visible:outline-rose-600"

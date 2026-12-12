@@ -127,13 +127,49 @@ pub async fn parse_eml_file(eml_path: &Path, attach_dir: &Path) -> Result<Parsed
             }
         }
 
-        // 附件落盘保存
+        // 附件落盘保存：若文件不存在或磁盘长度与 MIME 载荷不一致，采用全局唯一临时文件 + 原子重命名修复残缺缓存
         fs::create_dir_all(attach_dir).await?;
         let target_path = attach_dir.join(format!("{}_{}", idx + 1, safe_name));
-        if !target_path.exists() {
-            let mut file = File::create(&target_path).await?;
+        let expected_len = bytes.len() as u64;
+        let cache_valid = tokio::fs::metadata(&target_path)
+            .await
+            .map(|m| m.is_file() && m.len() == expected_len)
+            .unwrap_or(false);
+        if !cache_valid {
+            let tmp_path = attach_dir.join(format!(
+                ".{}_{}.{}.{}.tmp",
+                idx + 1,
+                safe_name,
+                std::process::id(),
+                uuid::Uuid::new_v4()
+            ));
+            let mut file = File::create(&tmp_path).await?;
             file.write_all(bytes).await?;
             file.flush().await?;
+            drop(file);
+            if let Err(rename_err) = fs::rename(&tmp_path, &target_path).await {
+                // 若并发任务已抢先写入完整目标文件，则安全复用并清理自己的临时文件；否则先删旧残缺文件再重试 rename
+                let already_complete = tokio::fs::metadata(&target_path)
+                    .await
+                    .map(|m| m.is_file() && m.len() == expected_len)
+                    .unwrap_or(false);
+                if already_complete {
+                    let _ = fs::remove_file(&tmp_path).await;
+                } else {
+                    let _ = fs::remove_file(&target_path).await;
+                    if let Err(retry_err) = fs::rename(&tmp_path, &target_path).await {
+                        let still_complete = tokio::fs::metadata(&target_path)
+                            .await
+                            .map(|m| m.is_file() && m.len() == expected_len)
+                            .unwrap_or(false);
+                        let _ = fs::remove_file(&tmp_path).await;
+                        if !still_complete {
+                            return Err(retry_err)
+                                .with_context(|| format!("写入附件缓存失败（首次: {rename_err}）"));
+                        }
+                    }
+                }
+            }
         }
 
         // 仅把非纯内嵌图片（或带明确文件名的）列入附件列表
@@ -190,7 +226,19 @@ fn extract_address_list(addr: Option<&mail_parser::Address<'_>>) -> Vec<String> 
             .filter_map(|a| {
                 let email = a.address()?;
                 match a.name().map(|n| n.trim()).filter(|n| !n.is_empty()) {
-                    Some(name) => Some(format!("{name} <{email}>")),
+                    Some(name) => {
+                        let needs_quote = name.contains(',')
+                            || name.contains(';')
+                            || name.contains('"')
+                            || name.contains('<')
+                            || name.contains('>');
+                        if needs_quote {
+                            let escaped = name.replace('\\', "\\\\").replace('"', "\\\"");
+                            Some(format!("\"{escaped}\" <{email}>"))
+                        } else {
+                            Some(format!("{name} <{email}>"))
+                        }
+                    }
                     None => Some(email.to_string()),
                 }
             })
@@ -323,5 +371,113 @@ pub fn sanitize_filename(name: &str) -> String {
         "attachment".to_string()
     } else {
         trimmed.to_string()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn extract_address_list_quotes_display_name_with_comma() {
+        let raw = b"From: \"Doe, Jane\" <jane@example.com>\r\nTo: \"Doe, Jane\" <jane@example.com>, Bob <bob@example.com>\r\nSubject: test\r\n\r\nhi";
+        let msg = MessageParser::default().parse(raw).unwrap();
+        let to = extract_address_list(msg.to());
+        assert_eq!(
+            to,
+            vec![
+                "\"Doe, Jane\" <jane@example.com>".to_string(),
+                "Bob <bob@example.com>".to_string()
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn parse_eml_repairs_truncated_cached_attachment() {
+        let base = std::env::temp_dir().join(format!(
+            "juyou_mime_test_{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let attach_dir = base.join("attachments");
+        fs::create_dir_all(&attach_dir).await.unwrap();
+        let eml_path = base.join("sample.eml");
+        let eml = concat!(
+            "From: a@example.com\r\n",
+            "To: b@example.com\r\n",
+            "Subject: Att\r\n",
+            "MIME-Version: 1.0\r\n",
+            "Content-Type: multipart/mixed; boundary=\"bnd\"\r\n\r\n",
+            "--bnd\r\n",
+            "Content-Type: text/plain\r\n\r\n",
+            "hello\r\n",
+            "--bnd\r\n",
+            "Content-Type: application/octet-stream; name=\"demo.bin\"\r\n",
+            "Content-Disposition: attachment; filename=\"demo.bin\"\r\n",
+            "Content-Transfer-Encoding: base64\r\n\r\n",
+            "MTIzNDU2\r\n",
+            "--bnd--\r\n"
+        );
+        fs::write(&eml_path, eml.as_bytes()).await.unwrap();
+
+        // 首次解析提取 6 字节附件 ("123456")
+        let first = parse_eml_file(&eml_path, &attach_dir).await.unwrap();
+        assert_eq!(first.attachments.len(), 1);
+        let saved = Path::new(&first.attachments[0].saved_path);
+        assert_eq!(fs::read(saved).await.unwrap(), b"123456");
+
+        // 人为截短缓存附件至 2 字节，再次打开必须自动修复为完整 6 字节
+        fs::write(saved, b"12").await.unwrap();
+        assert_eq!(fs::read(saved).await.unwrap().len(), 2);
+
+        let second = parse_eml_file(&eml_path, &attach_dir).await.unwrap();
+        assert_eq!(second.attachments[0].size, 6);
+        assert_eq!(fs::read(saved).await.unwrap(), b"123456");
+
+        let _ = fs::remove_dir_all(&base).await;
+    }
+
+    #[tokio::test]
+    async fn parse_eml_handles_concurrent_attachment_extraction_without_error() {
+        let base = std::env::temp_dir().join(format!(
+            "juyou_mime_conc_{}",
+            uuid::Uuid::new_v4()
+        ));
+        let attach_dir = base.join("attachments");
+        fs::create_dir_all(&attach_dir).await.unwrap();
+        let eml_path = base.join("conc.eml");
+        let eml = concat!(
+            "From: a@example.com\r\n",
+            "To: b@example.com\r\n",
+            "Subject: Concurrent\r\n",
+            "MIME-Version: 1.0\r\n",
+            "Content-Type: multipart/mixed; boundary=\"bnd\"\r\n\r\n",
+            "--bnd\r\n",
+            "Content-Type: text/plain\r\n\r\n",
+            "hello\r\n",
+            "--bnd\r\n",
+            "Content-Type: application/octet-stream; name=\"conc.bin\"\r\n",
+            "Content-Disposition: attachment; filename=\"conc.bin\"\r\n",
+            "Content-Transfer-Encoding: base64\r\n\r\n",
+            "MTIzNDU2Nzg5MA==\r\n",
+            "--bnd--\r\n"
+        );
+        fs::write(&eml_path, eml.as_bytes()).await.unwrap();
+
+        let mut handles = Vec::new();
+        for _ in 0..12 {
+            let e = eml_path.clone();
+            let a = attach_dir.clone();
+            handles.push(tokio::spawn(async move { parse_eml_file(&e, &a).await }));
+        }
+        for h in handles {
+            let res = h.await.unwrap().expect("并发解析附件不应报错");
+            assert_eq!(res.attachments.len(), 1);
+            assert_eq!(res.attachments[0].size, 10);
+        }
+
+        let _ = fs::remove_dir_all(&base).await;
     }
 }

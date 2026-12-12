@@ -327,6 +327,8 @@ export interface ContactSuggestion {
 export interface CacheStats {
   totalBytes: number;
   fileCount: number;
+  remainingBytes?: number;
+  remainingFileCount?: number;
 }
 
 export interface AppPreferences {
@@ -373,19 +375,24 @@ export interface ExportedAccountItem {
   smtpPort: number;
   useSsl: boolean;
   credential: string;
+  missingCredential?: boolean;
 }
 
 export interface ExportedConfigBundle {
   version: string;
   exportedAt: number;
   accounts: ExportedAccountItem[];
-  proxy: NetworkOAuthSettings["proxy"];
-  oauth: NetworkOAuthSettings["oauth"];
+  proxy?: NetworkOAuthSettings["proxy"];
+  oauth?: NetworkOAuthSettings["oauth"];
+  missingCredentialEmails?: string[];
 }
 
 export interface ImportConfigSummary {
   importedCount: number;
   skippedCount: number;
+  needReauthEmails: string[];
+  proxyUpdated: boolean;
+  oauthUpdated: boolean;
 }
 
 export const exportConfigBundle = () =>
