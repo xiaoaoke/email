@@ -954,24 +954,31 @@ fn infer_folder_role(
         ("trash" | "deleted" | "deleted items" | "deleted messages" | "bin", _)
         | (_, "已删除" | "已删除邮件" | "废纸篓" | "垃圾箱") => "trash".to_string(),
         ("junk" | "junk e-mail" | "junk email" | "spam", _)
-        | (_, "垃圾邮件" | "广告邮件") => "junk".to_string(),
+        | (_, "垃圾邮件") => "junk".to_string(),
         _ => "custom".to_string(),
     }
 }
 
 fn localized_folder_name(role: &str, decoded: &str) -> String {
+    let leaf = decoded.rsplit(['/', '.']).next().unwrap_or(decoded).trim();
     match role {
         "inbox" => "收件箱".to_string(),
         "sent" => "已发送".to_string(),
         "drafts" => "草稿箱".to_string(),
         "trash" => "已删除".to_string(),
-        "junk" => "垃圾邮件".to_string(),
+        "junk" => {
+            if !leaf.is_empty() && !leaf.is_ascii() && leaf != "垃圾邮件" {
+                leaf.to_string()
+            } else {
+                "垃圾邮件".to_string()
+            }
+        }
         _ => decoded.to_string(),
     }
 }
 
 /// 解码 IMAP Modified UTF-7 文件夹名（如 &XfJT0ZAB- -> 已发送）
-fn decode_imap_utf7(input: &str) -> String {
+pub(crate) fn decode_imap_utf7(input: &str) -> String {
     let mut output = String::with_capacity(input.len());
     let bytes = input.as_bytes();
     let mut i = 0;

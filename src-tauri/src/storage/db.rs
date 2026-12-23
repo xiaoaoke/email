@@ -366,6 +366,28 @@ impl Database {
             }
         }
 
+        // 兼容老数据库：修正历史将「广告邮件」误归为「垃圾邮件」导致的侧栏重复标签
+        if let Ok(mut stmt) = conn.prepare(
+            "SELECT id, remote_name FROM folders WHERE role = 'junk' AND name = '垃圾邮件'",
+        ) {
+            let candidates: Vec<(i64, String)> = stmt
+                .query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)))
+                .ok()
+                .map(|iter| iter.filter_map(Result::ok).collect())
+                .unwrap_or_default();
+            drop(stmt);
+            for (fid, remote) in candidates {
+                let decoded = crate::core::imap::decode_imap_utf7(&remote);
+                let leaf = decoded.rsplit(['/', '.']).next().unwrap_or(&decoded).trim();
+                if leaf == "广告邮件" {
+                    let _ = conn.execute(
+                        "UPDATE folders SET name = '广告邮件', role = 'custom' WHERE id = ?1",
+                        params![fid],
+                    );
+                }
+            }
+        }
+
         Ok(())
     }
 

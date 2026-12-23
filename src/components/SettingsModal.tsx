@@ -107,7 +107,7 @@ export default function SettingsModal({
   const [translateApiBase, setTranslateApiBase] = useState("https://api.deepseek.com/v1");
   const [translateApiKey, setTranslateApiKey] = useState("");
   const [translateModel, setTranslateModel] = useState("deepseek-chat");
-  const [appVersion, setAppVersion] = useState("0.4.0");
+  const [appVersion, setAppVersion] = useState("0.4.1");
   const [checkingUpdate, setCheckingUpdate] = useState(false);
   const [saving, setSaving] = useState(false);
   const [notice, setNotice] = useState<string | null>(null);
@@ -395,7 +395,7 @@ export default function SettingsModal({
         setNotice(`当前 v${appVersion} 已是最新版本`);
       }
     } catch (err) {
-      setErrorMsg(`检查更新失败（请确认网络通畅或更新服务 ff.dyxiu.cn 已就绪）：${String(err)}`);
+      setErrorMsg(`检查更新失败（请确认网络连接正常）：${String(err)}`);
     } finally {
       setCheckingUpdate(false);
     }
@@ -636,17 +636,12 @@ export default function SettingsModal({
 
           {/* 应用版本与自动更新 */}
           <section className="flex items-center justify-between gap-3 rounded-lg border border-slate-200 bg-slate-50/70 p-3.5">
-            <div className="min-w-0">
-              <div className="flex items-center gap-2 text-sm font-semibold text-slate-800">
-                <RefreshCw className="h-4 w-4 text-blue-600" />
-                <span>聚邮版本与自动更新</span>
-                <span className="rounded bg-blue-50 px-1.5 py-0.5 font-mono text-[11px] font-medium text-blue-700">
-                  v{appVersion}
-                </span>
-              </div>
-              <p className="mt-0.5 text-[11px] text-slate-500">
-                更新源：https://ff.dyxiu.cn（支持 Ed25519 签名校验与一键覆盖升级）
-              </p>
+            <div className="flex min-w-0 items-center gap-2 text-sm font-semibold text-slate-800">
+              <RefreshCw className="h-4 w-4 text-blue-600" />
+              <span>聚邮版本与自动更新</span>
+              <span className="rounded bg-blue-50 px-1.5 py-0.5 font-mono text-[11px] font-medium text-blue-700">
+                v{appVersion}
+              </span>
             </div>
             <button
               type="button"

@@ -10,7 +10,7 @@
 
 基于 **Tauri 2.0 + Rust + React + TypeScript + SQLite** 构建，原生编译期 LTO 瘦身，中文安装向导仅 **~3.05 MB**（免安装绿色单文件仅 **~7.57 MB**），零云端服务器中转，所有邮箱凭据与 OAuth 密钥均加密存储于操作系统凭据库，适合日常高频多账号办公与个人隐私收发。
 
-> 最新版本：**[v0.4.0 Releases 下载](https://github.com/xiaoaoke/email/releases/tag/v0.4.0)**（提供 Windows 64 位中文安装向导 `.exe`、`.msi` 与免安装绿色便携版）
+> 最新版本：**[v0.4.1 Releases 下载](https://github.com/xiaoaoke/email/releases/tag/v0.4.1)**（提供 Windows 64 位中文安装向导 `.exe`、`.msi` 与免安装绿色便携版）
 
 ---
 
@@ -145,14 +145,15 @@ cd src-tauri; cargo test
 npm run tauri build
 ```
 打包产物位于：
-- NSIS 中文安装向导：`src-tauri/target/release/bundle/nsis/聚邮_0.4.0_x64-setup.exe`
-- MSI 中文安装包：`src-tauri/target/release/bundle/msi/聚邮_0.4.0_x64_zh-CN.msi`
+- NSIS 中文安装向导：`src-tauri/target/release/bundle/nsis/聚邮_0.4.1_x64-setup.exe`
+- MSI 中文安装包：`src-tauri/target/release/bundle/msi/聚邮_0.4.1_x64_zh-CN.msi`
 - 独立绿色可执行文件：`src-tauri/target/release/email-client.exe`
 
 ---
 
 ## 版本更新记录
 
+- **v0.4.1**：修复网易 126/163 邮箱「广告邮件」被归为「垃圾邮件」导致侧栏出现两个重复「垃圾邮件」标签的问题（老库升级自动无损修正）；精简设置页版本更新卡片文案。
 - **v0.4.0**：正式上线应用内自动更新与阿里云专用翻译模型适配——① 接入 `tauri-plugin-updater` + `tauri-plugin-process` + Ed25519 数字签名校验，支持启动 5 秒后后台静默检更、设置页手动「检查更新」、实时下载进度条与一键静默覆盖重启升级，内置国内加速反代更新源 `https://ff.dyxiu.cn`（提供 Cloudflare Workers 与腾讯 EdgeOne 边缘函数反代脚本）；② 原生适配阿里云百炼专业翻译模型 `qwen-mt-flash` / `qwen-mt-turbo` / `qwen-mt-plus`（`user` 角色 + `translation_options` 4 并发保序直译），并为其他不支持 `system` 角色的 OpenAI 兼容模型增加自动降级重试。
 - **v0.3.9**：新增外文邮件一键翻译与单实例防多开保护——① 阅读器支持本地外文检测引导条，手动一键翻译并完整保留原邮件 HTML 排版，支持「中文译文 / 双语对照 / 查看原文」切换、SQLite 本地译文秒开缓存，内置免费免配置引擎（自动复用本地代理）并支持在设置页切换自定义 OpenAI 兼容 API（DeepSeek / 通义 / OpenAI / 本机 Ollama 离线翻译，API Key 加密存入 Windows 凭据库）；② 接入 `tauri-plugin-single-instance` 单实例保护，重复点击启动图标直接唤醒已有主窗口，彻底杜绝多开进程与重复系统托盘图标。
 - **v0.3.8**：深度核验全面收口与安全加强——邮件兼容移动升级为精确字节范围 + 内容指纹校验 + 一对一副本认领（彻底杜绝丢信与重复副本）；引用原文开关纳入草稿脏检查防误发敏感内容；换服务器/删账号/清缓存全路径保护本地草稿附件并区分保留与失败计数；转发附件改用 SHA-256 独立子目录保留原始干净文件名与 Windows 保留设备名防护；禁用代理自动清洗历史敏感配置；启用主窗口严格 CSP、通知弹窗最小权限隔离与备份文件格式校验；修复会话时间线祖先关联、全部已读/批量移动视图一致性、弹窗快捷键穿透与全部附件页错误提示（18 项 Rust 单元测试全部通过）。
