@@ -1,4 +1,4 @@
-use crate::core::{idle, imap, keyring, mime, oauth, providers, proxy, smtp};
+use crate::core::{idle, imap, keyring, mime, oauth, providers, proxy, smtp, translate};
 use crate::storage::db::{
     Account, AttachmentListItem, ContactSuggestion, Folder, LocalDraft, MessageDetail,
     MessageSummary, ThreadItem,
@@ -2495,6 +2495,98 @@ pub async fn read_backup_file(window: tauri::WebviewWindow) -> Result<Option<Str
         .map_err(|e| format!("读取备份失败: {e}"))?;
     check_backup_json(&content)?;
     Ok(Some(content))
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TranslateMessageResult {
+    pub translations: Vec<String>,
+    pub from_cache: bool,
+    pub engine_label: String,
+}
+
+#[tauri::command]
+pub fn get_translation_settings(
+    state: State<'_, AppState>,
+) -> Result<translate::TranslationSettings, String> {
+    Ok(translate::load_translation_settings(&state.db))
+}
+
+#[tauri::command]
+pub fn save_translation_settings(
+    state: State<'_, AppState>,
+    settings: translate::TranslationSettings,
+) -> Result<(), String> {
+    translate::save_translation_settings(&state.db, &settings)
+        .map_err(|e| format!("保存翻译设置失败: {e:#}"))
+}
+
+#[tauri::command]
+pub async fn translate_message_texts(
+    state: State<'_, AppState>,
+    message_id: i64,
+    texts: Vec<String>,
+    force_refresh: Option<bool>,
+) -> Result<TranslateMessageResult, String> {
+    use sha2::{Digest, Sha256};
+
+    if texts.is_empty() {
+        return Ok(TranslateMessageResult {
+            translations: vec![],
+            from_cache: true,
+            engine_label: String::new(),
+        });
+    }
+
+    let cfg = translate::load_translation_settings(&state.db);
+    let engine_key = translate::engine_cache_key(&cfg);
+    let engine_label = if cfg.provider == "openai" {
+        format!("AI 翻译 ({})", cfg.model.trim())
+    } else {
+        "免费在线翻译".to_string()
+    };
+
+    let joined = serde_json::to_string(&texts).unwrap_or_default();
+    let source_hash = format!("{:x}", Sha256::digest(joined.as_bytes()));
+
+    if !force_refresh.unwrap_or(false) {
+        if let Ok(Some(cached)) =
+            state
+                .db
+                .get_cached_translation(message_id, &engine_key, &source_hash)
+        {
+            if cached.len() == texts.len() {
+                return Ok(TranslateMessageResult {
+                    translations: cached,
+                    from_cache: true,
+                    engine_label,
+                });
+            }
+        }
+    }
+
+    let proxy_cfg = proxy::load_proxy_config(&state.db);
+    let translated = translate::translate_texts(&cfg, &proxy_cfg, &texts)
+        .await
+        .map_err(|e| format!("{e:#}"))?;
+
+    let now_ts = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0);
+    let _ = state.db.save_cached_translation(
+        message_id,
+        &engine_key,
+        &source_hash,
+        &translated,
+        now_ts,
+    );
+
+    Ok(TranslateMessageResult {
+        translations: translated,
+        from_cache: false,
+        engine_label,
+    })
 }
 
 #[cfg(test)]

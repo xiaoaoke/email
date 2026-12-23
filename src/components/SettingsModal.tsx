@@ -7,6 +7,7 @@ import {
   HardDrive,
   Image,
   KeyRound,
+  Languages,
   Loader2,
   Power,
   Save,
@@ -21,11 +22,13 @@ import {
   getAppPreferences,
   getCacheStats,
   getNetworkOAuthSettings,
+  getTranslationSettings,
   importConfigBundle,
   listAccounts,
   readBackupFile,
   saveAppPreferences,
   saveNetworkOAuthSettings,
+  saveTranslationSettings,
   writeBackupFile,
   type Account,
   type CacheStats,
@@ -95,6 +98,10 @@ export default function SettingsModal({
   const [backupPassword, setBackupPassword] = useState("");
   const [exportingBackup, setExportingBackup] = useState(false);
   const [importingBackup, setImportingBackup] = useState(false);
+  const [translateProvider, setTranslateProvider] = useState<"free" | "openai">("free");
+  const [translateApiBase, setTranslateApiBase] = useState("https://api.deepseek.com/v1");
+  const [translateApiKey, setTranslateApiKey] = useState("");
+  const [translateModel, setTranslateModel] = useState("deepseek-chat");
   const [saving, setSaving] = useState(false);
   const [notice, setNotice] = useState<string | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
@@ -130,6 +137,14 @@ export default function SettingsModal({
       .catch(() => {});
     void getCacheStats()
       .then((c) => setCacheStats(c))
+      .catch(() => {});
+    void getTranslationSettings()
+      .then((t) => {
+        setTranslateProvider(t.provider === "openai" ? "openai" : "free");
+        setTranslateApiBase(t.apiBaseUrl || "https://api.deepseek.com/v1");
+        setTranslateApiKey(t.apiKey || "");
+        setTranslateModel(t.model || "deepseek-chat");
+      })
       .catch(() => {});
   }, [open]);
 
@@ -380,6 +395,13 @@ export default function SettingsModal({
         },
       };
       await saveNetworkOAuthSettings(payload);
+      await saveTranslationSettings({
+        provider: translateProvider,
+        apiBaseUrl: translateApiBase.trim(),
+        apiKey: translateApiKey.trim(),
+        model: translateModel.trim(),
+        targetLang: "zh-CN",
+      });
       await saveAppPreferences({
         autostart: autostartDraft,
         notifyPopupEnabled: popupDraft,
@@ -581,6 +603,74 @@ export default function SettingsModal({
               )}
               一键清理缓存
             </button>
+          </section>
+
+          {/* 邮件翻译引擎设置 */}
+          <section className="space-y-2.5 rounded-lg border border-slate-200 bg-slate-50/70 p-3.5">
+            <div className="flex items-center justify-between gap-2">
+              <div className="flex items-center gap-2 text-sm font-semibold text-slate-800">
+                <Languages className="h-4 w-4 text-blue-600" />
+                <span>外文邮件翻译引擎</span>
+              </div>
+              <div className="inline-flex overflow-hidden rounded-md border border-slate-200 bg-white text-xs">
+                <button
+                  type="button"
+                  onClick={() => setTranslateProvider("free")}
+                  className={`cursor-pointer px-2.5 py-1 font-medium transition ${
+                    translateProvider === "free"
+                      ? "bg-blue-600 text-white"
+                      : "text-slate-600 hover:bg-slate-50"
+                  }`}
+                >
+                  免费免配置
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setTranslateProvider("openai")}
+                  className={`cursor-pointer border-l border-slate-200 px-2.5 py-1 font-medium transition ${
+                    translateProvider === "openai"
+                      ? "bg-blue-600 text-white"
+                      : "text-slate-600 hover:bg-slate-50"
+                  }`}
+                >
+                  自定义 AI / Ollama
+                </button>
+              </div>
+            </div>
+            {translateProvider === "free" ? (
+              <p className="text-[11px] leading-relaxed text-slate-500">
+                开箱即用，自动走本地代理（如已开启），支持保留原邮件 HTML 排版及「中文译文 / 双语对照 / 原文」一键切换，仅在手动点击翻译时才发送文本。
+              </p>
+            ) : (
+              <div className="space-y-2 pt-1">
+                <p className="text-[11px] leading-relaxed text-slate-500">
+                  支持任意 OpenAI 兼容接口（DeepSeek、通义千问、OpenAI，或本机 Ollama 如 <code className="rounded bg-slate-200/70 px-1">http://127.0.0.1:11434/v1</code> 实现纯离线翻译）。API Key 加密存入系统凭据库。
+                </p>
+                <div className="grid grid-cols-2 gap-2">
+                  <input
+                    type="text"
+                    value={translateApiBase}
+                    onChange={(e) => setTranslateApiBase(e.target.value)}
+                    placeholder="API Base URL（如 https://api.deepseek.com/v1）"
+                    className="col-span-2 rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-xs text-slate-900 outline-none focus:border-blue-600"
+                  />
+                  <input
+                    type="text"
+                    value={translateModel}
+                    onChange={(e) => setTranslateModel(e.target.value)}
+                    placeholder="模型名（如 deepseek-chat / qwen2.5:7b）"
+                    className="rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-xs text-slate-900 outline-none focus:border-blue-600"
+                  />
+                  <input
+                    type="password"
+                    value={translateApiKey}
+                    onChange={(e) => setTranslateApiKey(e.target.value)}
+                    placeholder="API Key（本机 Ollama 可留空）"
+                    className="rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-xs text-slate-900 outline-none focus:border-blue-600"
+                  />
+                </div>
+              </div>
+            )}
           </section>
 
           {/* 账号密码与配置导出 / 导入 */}

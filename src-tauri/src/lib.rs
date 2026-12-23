@@ -84,6 +84,10 @@ pub fn run() {
     #[allow(deprecated)]
     let _ = rustls::crypto::ring::default_provider().install_default();
     tauri::Builder::default()
+        // 单实例保护必须作为首个插件注册：已有进程运行时直接唤醒主窗口，禁止多开进程与重复托盘图标
+        .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
+            restore_main_window(app);
+        }))
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_notification::init())
@@ -199,6 +203,9 @@ pub fn run() {
                 commands::get_latest_popup,
                 commands::open_main_from_popup,
                 commands::dismiss_popup,
+                commands::get_translation_settings,
+                commands::save_translation_settings,
+                commands::translate_message_texts,
             ];
             move |invoke: tauri::ipc::Invoke<tauri::Wry>| {
                 let allowed = command_allowed(

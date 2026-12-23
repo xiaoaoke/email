@@ -305,6 +305,16 @@ impl Database {
                 updated_at INTEGER NOT NULL
             );
 
+            CREATE TABLE IF NOT EXISTS message_translations (
+                message_id INTEGER NOT NULL,
+                engine_key TEXT NOT NULL,
+                source_hash TEXT NOT NULL,
+                translations_json TEXT NOT NULL,
+                updated_at INTEGER NOT NULL,
+                PRIMARY KEY (message_id, engine_key),
+                FOREIGN KEY (message_id) REFERENCES messages(id) ON DELETE CASCADE
+            );
+
             INSERT INTO messages_fts(messages_fts) VALUES('rebuild');
             ",
         )?;
@@ -1744,6 +1754,53 @@ impl Database {
         Ok(())
     }
 
+    pub fn get_cached_translation(
+        &self,
+        message_id: i64,
+        engine_key: &str,
+        source_hash: &str,
+    ) -> Result<Option<Vec<String>>, rusqlite::Error> {
+        let conn = self.conn.lock().expect("数据库锁异常");
+        let row: Option<(String, String)> = conn
+            .query_row(
+                "SELECT source_hash, translations_json
+                 FROM message_translations
+                 WHERE message_id = ?1 AND engine_key = ?2",
+                params![message_id, engine_key],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        let Some((saved_hash, json_str)) = row else {
+            return Ok(None);
+        };
+        if saved_hash != source_hash {
+            return Ok(None);
+        }
+        Ok(serde_json::from_str::<Vec<String>>(&json_str).ok())
+    }
+
+    pub fn save_cached_translation(
+        &self,
+        message_id: i64,
+        engine_key: &str,
+        source_hash: &str,
+        translations: &[String],
+        updated_at: i64,
+    ) -> Result<(), rusqlite::Error> {
+        let json_str = serde_json::to_string(translations).unwrap_or_else(|_| "[]".to_string());
+        let conn = self.conn.lock().expect("数据库锁异常");
+        conn.execute(
+            "INSERT INTO message_translations (message_id, engine_key, source_hash, translations_json, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5)
+             ON CONFLICT(message_id, engine_key) DO UPDATE SET
+               source_hash = excluded.source_hash,
+               translations_json = excluded.translations_json,
+               updated_at = excluded.updated_at",
+            params![message_id, engine_key, source_hash, json_str, updated_at],
+        )?;
+        Ok(())
+    }
+
     pub fn list_drafts(&self) -> Result<Vec<LocalDraft>, rusqlite::Error> {
         let conn = self.conn.lock().expect("数据库锁异常");
         let mut stmt = conn.prepare(
@@ -2094,5 +2151,39 @@ mod tests {
         let thread = db.list_thread_messages(newest_id).unwrap();
         assert!(thread.iter().any(|t| t.id == newest_id));
         assert!(thread.windows(2).all(|w| w[0].date_ts <= w[1].date_ts));
+    }
+
+    #[test]
+    fn translation_cache_roundtrip_and_invalidates_on_hash_change() {
+        let db = open_temp_db("trans_cache");
+        let acc = make_account("acc-tr");
+        db.insert_account(&acc).unwrap();
+        let folder = db.upsert_folder(&acc.id, "收件箱", "INBOX", "inbox").unwrap();
+        db.commit_synced_headers(&acc.id, folder.id, 0, 0, 1, false, 1, &[make_header(1)])
+            .unwrap();
+        let msg_id = db
+            .list_messages("folder", Some(&acc.id), Some(folder.id), 10, 0)
+            .unwrap()[0]
+            .id;
+
+        assert!(db
+            .get_cached_translation(msg_id, "free:zh-CN", "hash-a")
+            .unwrap()
+            .is_none());
+
+        let items = vec!["你好".to_string(), "世界".to_string()];
+        db.save_cached_translation(msg_id, "free:zh-CN", "hash-a", &items, 1000)
+            .unwrap();
+
+        assert_eq!(
+            db.get_cached_translation(msg_id, "free:zh-CN", "hash-a")
+                .unwrap(),
+            Some(items)
+        );
+        // 源文本哈希变化时必须视为缓存失效
+        assert!(db
+            .get_cached_translation(msg_id, "free:zh-CN", "hash-b")
+            .unwrap()
+            .is_none());
     }
 }

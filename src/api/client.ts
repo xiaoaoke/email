@@ -450,3 +450,34 @@ export const listAllAttachments = (limit?: number) =>
   invoke<AttachmentListItem[]>("list_all_attachments", {
     limit: limit ?? 200,
   });
+
+export interface TranslationSettings {
+  provider: "free" | "openai";
+  apiBaseUrl: string;
+  apiKey: string;
+  model: string;
+  targetLang: string;
+}
+
+export interface TranslateMessageResult {
+  translations: string[];
+  fromCache: boolean;
+  engineLabel: string;
+}
+
+export const getTranslationSettings = () =>
+  invoke<TranslationSettings>("get_translation_settings");
+
+export const saveTranslationSettings = (settings: TranslationSettings) =>
+  invoke<void>("save_translation_settings", { settings });
+
+export const translateMessageTexts = (
+  messageId: number,
+  texts: string[],
+  forceRefresh = false
+) =>
+  invoke<TranslateMessageResult>("translate_message_texts", {
+    messageId,
+    texts,
+    forceRefresh,
+  });

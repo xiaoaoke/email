@@ -6,3 +6,4 @@ pub mod oauth;
 pub mod providers;
 pub mod proxy;
 pub mod smtp;
+pub mod translate;

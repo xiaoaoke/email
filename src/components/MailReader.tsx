@@ -2,6 +2,11 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import { openUrl } from "@tauri-apps/plugin-opener";
 import { formatDateTime, sanitizeMailHtml } from "../utils/mailHtml";
 import {
+  buildHtmlTranslationPlan,
+  buildPlainTranslationPlan,
+  isLikelyForeignMail,
+} from "../utils/mailTranslate";
+import {
   ChevronDown,
   ChevronRight,
   Download,
@@ -9,10 +14,12 @@ import {
   EyeOff,
   FolderInput,
   Forward,
+  Languages,
   Loader2,
   MailOpen,
   MessagesSquare,
   Paperclip,
+  RefreshCw,
   Reply,
   ReplyAll,
   ShieldAlert,
@@ -22,6 +29,7 @@ import {
 import {
   openAttachment,
   saveAttachmentAs,
+  translateMessageTexts,
   type Folder,
   type MessageDetail,
   type ThreadItem,
@@ -73,10 +81,28 @@ export default function MailReader({
   );
   const [moveOpen, setMoveOpen] = useState(false);
   const [threadExpanded, setThreadExpanded] = useState(true);
+  const [translating, setTranslating] = useState(false);
+  const [translateMode, setTranslateMode] = useState<
+    "original" | "translated" | "bilingual"
+  >("original");
+  const [translationState, setTranslationState] = useState<{
+    messageId: number;
+    subject: string | null;
+    bodyTranslations: string[];
+    fromCache: boolean;
+    engineLabel: string;
+  } | null>(null);
+  const [translateError, setTranslateError] = useState<string | null>(null);
+  const translateSeqRef = useRef(0);
   const iframeRef = useRef<HTMLIFrameElement>(null);
 
   useEffect(() => {
     setMoveOpen(false);
+    translateSeqRef.current += 1;
+    setTranslating(false);
+    setTranslateMode("original");
+    setTranslationState(null);
+    setTranslateError(null);
   }, [detail?.id]);
 
   const handleIframeLoad = () => {
@@ -108,6 +134,89 @@ export default function MailReader({
     if (!detail?.textHtml) return null;
     return sanitizeMailHtml(detail.textHtml, effectiveAllowRemote);
   }, [detail?.id, detail?.textHtml, effectiveAllowRemote]);
+
+  const htmlPlan = useMemo(() => {
+    if (!rendered) return null;
+    return buildHtmlTranslationPlan(rendered.html);
+  }, [rendered]);
+
+  const plainPlan = useMemo(() => {
+    if (rendered || !detail?.textPlain) return null;
+    return buildPlainTranslationPlan(detail.textPlain);
+  }, [rendered, detail?.textPlain]);
+
+  const likelyForeign = useMemo(() => {
+    if (!detail) return false;
+    return isLikelyForeignMail(detail.subject, detail.textPlain, detail.textHtml);
+  }, [detail?.id, detail?.subject, detail?.textPlain, detail?.textHtml]);
+
+  const activeTranslation =
+    detail && translationState && translationState.messageId === detail.id
+      ? translationState
+      : null;
+
+  const finalIframeHtml = useMemo(() => {
+    if (!rendered) return null;
+    if (!activeTranslation || translateMode === "original" || !htmlPlan) {
+      return rendered.html;
+    }
+    return htmlPlan.render(activeTranslation.bodyTranslations, translateMode);
+  }, [rendered, activeTranslation, translateMode, htmlPlan]);
+
+  const finalPlainText = useMemo(() => {
+    if (!detail) return "";
+    if (!activeTranslation || translateMode === "original" || !plainPlan) {
+      return detail.textPlain || "(此邮件无正文内容)";
+    }
+    return plainPlan.render(activeTranslation.bodyTranslations, translateMode);
+  }, [detail, activeTranslation, translateMode, plainPlan]);
+
+  const handleTranslate = async (forceRefresh = false) => {
+    if (!detail || translating) return;
+    if (!forceRefresh && activeTranslation) {
+      setTranslateMode((prev) =>
+        prev === "original" ? "translated" : "original"
+      );
+      return;
+    }
+    const bodyTexts = htmlPlan ? htmlPlan.texts : (plainPlan?.texts ?? []);
+    const hasSubject = detail.subject.trim().length > 0;
+    const payload = hasSubject ? [detail.subject, ...bodyTexts] : bodyTexts;
+    if (payload.length === 0) {
+      onNotify("当前邮件没有可翻译的文本内容");
+      return;
+    }
+
+    const reqSeq = ++translateSeqRef.current;
+    const targetMsgId = detail.id;
+    setTranslating(true);
+    setTranslateError(null);
+    try {
+      const res = await translateMessageTexts(targetMsgId, payload, forceRefresh);
+      if (reqSeq !== translateSeqRef.current) return;
+      const translatedSubject = hasSubject ? (res.translations[0] ?? null) : null;
+      const bodyTranslations = hasSubject
+        ? res.translations.slice(1)
+        : res.translations;
+      setTranslationState({
+        messageId: targetMsgId,
+        subject: translatedSubject,
+        bodyTranslations,
+        fromCache: res.fromCache,
+        engineLabel: res.engineLabel,
+      });
+      setTranslateMode("translated");
+    } catch (err) {
+      if (reqSeq !== translateSeqRef.current) return;
+      const msg = String(err);
+      setTranslateError(msg);
+      onNotify(`翻译失败：${msg}`);
+    } finally {
+      if (reqSeq === translateSeqRef.current) {
+        setTranslating(false);
+      }
+    }
+  };
 
   if (loading) {
     return (
@@ -149,10 +258,50 @@ export default function MailReader({
       {/* 邮件头部与操作工具栏 */}
       <header className="shrink-0 border-b border-slate-200 px-6 py-4">
         <div className="flex items-start justify-between gap-4">
-          <h1 className="text-lg font-semibold leading-snug text-slate-900">
-            {detail.subject}
-          </h1>
+          <div className="min-w-0 flex-1">
+            <h1 className="text-lg font-semibold leading-snug text-slate-900">
+              {activeTranslation &&
+              translateMode !== "original" &&
+              activeTranslation.subject
+                ? activeTranslation.subject
+                : detail.subject}
+            </h1>
+            {activeTranslation &&
+              translateMode !== "original" &&
+              activeTranslation.subject &&
+              activeTranslation.subject !== detail.subject && (
+                <p className="mt-0.5 text-xs text-slate-400">
+                  原标题：{detail.subject}
+                </p>
+              )}
+          </div>
           <div className="flex shrink-0 items-center gap-1">
+            <button
+              type="button"
+              onClick={() => void handleTranslate(false)}
+              disabled={translating}
+              aria-label={
+                activeTranslation && translateMode !== "original"
+                  ? "切换为原文"
+                  : "翻译邮件为中文"
+              }
+              title={
+                activeTranslation && translateMode !== "original"
+                  ? "切换为原文"
+                  : "翻译邮件为中文"
+              }
+              className={`cursor-pointer rounded-md p-2 transition focus-visible:outline-2 focus-visible:outline-blue-600 disabled:opacity-50 ${
+                activeTranslation && translateMode !== "original"
+                  ? "bg-blue-50 text-blue-600"
+                  : "text-slate-600 hover:bg-slate-100 hover:text-blue-600"
+              }`}
+            >
+              {translating ? (
+                <Loader2 className="h-4 w-4 animate-spin text-blue-600" />
+              ) : (
+                <Languages className="h-4 w-4" />
+              )}
+            </button>
             <button
               type="button"
               onClick={() => onReply(detail, false)}
@@ -355,6 +504,92 @@ export default function MailReader({
           </div>
         )}
 
+        {/* 外文检测提示条 / 翻译模式切换条 */}
+        {(activeTranslation || likelyForeign || translateError) && (
+          <div className="mt-3 flex flex-wrap items-center justify-between gap-2 rounded-lg border border-blue-100 bg-blue-50/70 px-3 py-2 text-xs text-blue-900">
+            <div className="flex items-center gap-2">
+              <Languages className="h-3.5 w-3.5 shrink-0 text-blue-600" />
+              {translating ? (
+                <span>正在翻译邮件内容，请稍候...</span>
+              ) : activeTranslation ? (
+                <span>
+                  已由 <strong>{activeTranslation.engineLabel}</strong> 翻译为中文
+                  {activeTranslation.fromCache ? "（本地缓存）" : ""}
+                </span>
+              ) : translateError ? (
+                <span className="text-rose-700">翻译失败：{translateError}</span>
+              ) : (
+                <span>检测到外文邮件，可一键翻译为中文（保留原邮件排版）</span>
+              )}
+            </div>
+            <div className="flex items-center gap-1.5">
+              {activeTranslation ? (
+                <>
+                  <div className="inline-flex overflow-hidden rounded-md border border-blue-200 bg-white">
+                    <button
+                      type="button"
+                      onClick={() => setTranslateMode("translated")}
+                      className={`cursor-pointer px-2.5 py-1 text-[11px] font-medium transition ${
+                        translateMode === "translated"
+                          ? "bg-blue-600 text-white"
+                          : "text-slate-600 hover:bg-slate-50"
+                      }`}
+                    >
+                      中文译文
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setTranslateMode("bilingual")}
+                      className={`cursor-pointer border-l border-blue-200 px-2.5 py-1 text-[11px] font-medium transition ${
+                        translateMode === "bilingual"
+                          ? "bg-blue-600 text-white"
+                          : "text-slate-600 hover:bg-slate-50"
+                      }`}
+                    >
+                      双语对照
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setTranslateMode("original")}
+                      className={`cursor-pointer border-l border-blue-200 px-2.5 py-1 text-[11px] font-medium transition ${
+                        translateMode === "original"
+                          ? "bg-blue-600 text-white"
+                          : "text-slate-600 hover:bg-slate-50"
+                      }`}
+                    >
+                      查看原文
+                    </button>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => void handleTranslate(true)}
+                    disabled={translating}
+                    title="重新翻译（忽略本地缓存）"
+                    className="inline-flex cursor-pointer items-center gap-1 rounded-md border border-blue-200 bg-white px-2 py-1 text-[11px] text-blue-700 transition hover:bg-blue-50 disabled:opacity-50"
+                  >
+                    <RefreshCw className="h-3 w-3" />
+                    重译
+                  </button>
+                </>
+              ) : (
+                <button
+                  type="button"
+                  onClick={() => void handleTranslate(false)}
+                  disabled={translating}
+                  className="inline-flex cursor-pointer items-center gap-1 rounded-md bg-blue-600 px-2.5 py-1 text-[11px] font-medium text-white transition hover:bg-blue-700 disabled:opacity-50"
+                >
+                  {translating ? (
+                    <Loader2 className="h-3 w-3 animate-spin" />
+                  ) : (
+                    <Languages className="h-3 w-3" />
+                  )}
+                  翻译为中文
+                </button>
+              )}
+            </div>
+          </div>
+        )}
+
         {/* 可点击打开 / 另存为的附件条 */}
         {detail.attachments.length > 0 && (
           <div className="mt-3 flex flex-wrap gap-2">
@@ -394,20 +629,20 @@ export default function MailReader({
 
       {/* 安全正文区域 */}
       <div className="flex-1 overflow-hidden bg-white">
-        {rendered ? (
+        {finalIframeHtml ? (
           <iframe
             ref={iframeRef}
-            key={`${detail.id}-${effectiveAllowRemote ? "remote" : "safe"}`}
+            key={`${detail.id}-${effectiveAllowRemote ? "remote" : "safe"}-${translateMode}-${activeTranslation ? "tr" : "orig"}`}
             title={detail.subject}
             sandbox="allow-same-origin"
-            srcDoc={rendered.html}
+            srcDoc={finalIframeHtml}
             onLoad={handleIframeLoad}
             className="h-full w-full border-0 bg-white"
           />
         ) : (
           <div className="h-full overflow-y-auto px-6 py-5">
             <pre className="whitespace-pre-wrap font-sans text-sm leading-relaxed text-slate-800">
-              {detail.textPlain || "(此邮件无正文内容)"}
+              {finalPlainText}
             </pre>
           </div>
         )}
