@@ -1,4 +1,6 @@
 import { useEffect, useRef, useState } from "react";
+import { getVersion } from "@tauri-apps/api/app";
+import { check, type Update } from "@tauri-apps/plugin-updater";
 import {
   Bell,
   Download,
@@ -10,6 +12,7 @@ import {
   Languages,
   Loader2,
   Power,
+  RefreshCw,
   Save,
   Shield,
   Trash2,
@@ -55,6 +58,7 @@ interface SettingsModalProps {
   onClose: () => void;
   onSaved: (msg: string) => void;
   onImported?: () => void;
+  onFoundUpdate?: (update: Update) => void;
 }
 
 function formatCacheSize(bytes: number): string {
@@ -78,6 +82,7 @@ export default function SettingsModal({
   onClose,
   onSaved,
   onImported,
+  onFoundUpdate,
 }: SettingsModalProps) {
   const [proxyEnabled, setProxyEnabled] = useState(false);
   const [proxyUrl, setProxyUrl] = useState("http://127.0.0.1:7890");
@@ -102,6 +107,8 @@ export default function SettingsModal({
   const [translateApiBase, setTranslateApiBase] = useState("https://api.deepseek.com/v1");
   const [translateApiKey, setTranslateApiKey] = useState("");
   const [translateModel, setTranslateModel] = useState("deepseek-chat");
+  const [appVersion, setAppVersion] = useState("0.4.0");
+  const [checkingUpdate, setCheckingUpdate] = useState(false);
   const [saving, setSaving] = useState(false);
   const [notice, setNotice] = useState<string | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
@@ -145,6 +152,9 @@ export default function SettingsModal({
         setTranslateApiKey(t.apiKey || "");
         setTranslateModel(t.model || "deepseek-chat");
       })
+      .catch(() => {});
+    void getVersion()
+      .then((v) => setAppVersion(v))
       .catch(() => {});
   }, [open]);
 
@@ -369,6 +379,25 @@ export default function SettingsModal({
       setErrorMsg(`清理缓存失败：${String(err)}`);
     } finally {
       setClearingCache(false);
+    }
+  };
+
+  const handleCheckUpdate = async () => {
+    setCheckingUpdate(true);
+    setNotice(null);
+    setErrorMsg(null);
+    try {
+      const update = await check();
+      if (update) {
+        onClose();
+        onFoundUpdate?.(update);
+      } else {
+        setNotice(`当前 v${appVersion} 已是最新版本`);
+      }
+    } catch (err) {
+      setErrorMsg(`检查更新失败（请确认网络通畅或更新服务 ff.dyxiu.cn 已就绪）：${String(err)}`);
+    } finally {
+      setCheckingUpdate(false);
     }
   };
 
@@ -602,6 +631,35 @@ export default function SettingsModal({
                 <Trash2 className="h-3.5 w-3.5" />
               )}
               一键清理缓存
+            </button>
+          </section>
+
+          {/* 应用版本与自动更新 */}
+          <section className="flex items-center justify-between gap-3 rounded-lg border border-slate-200 bg-slate-50/70 p-3.5">
+            <div className="min-w-0">
+              <div className="flex items-center gap-2 text-sm font-semibold text-slate-800">
+                <RefreshCw className="h-4 w-4 text-blue-600" />
+                <span>聚邮版本与自动更新</span>
+                <span className="rounded bg-blue-50 px-1.5 py-0.5 font-mono text-[11px] font-medium text-blue-700">
+                  v{appVersion}
+                </span>
+              </div>
+              <p className="mt-0.5 text-[11px] text-slate-500">
+                更新源：https://ff.dyxiu.cn（支持 Ed25519 签名校验与一键覆盖升级）
+              </p>
+            </div>
+            <button
+              type="button"
+              onClick={() => void handleCheckUpdate()}
+              disabled={checkingUpdate}
+              className="inline-flex shrink-0 cursor-pointer items-center gap-1.5 rounded-lg border border-blue-200 bg-white px-3 py-1.5 text-xs font-medium text-blue-700 transition hover:bg-blue-50 disabled:opacity-50"
+            >
+              {checkingUpdate ? (
+                <Loader2 className="h-3.5 w-3.5 animate-spin" />
+              ) : (
+                <RefreshCw className="h-3.5 w-3.5" />
+              )}
+              {checkingUpdate ? "检查中..." : "检查更新"}
             </button>
           </section>
 

@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useVirtualizer } from "@tanstack/react-virtual";
 import { listen } from "@tauri-apps/api/event";
+import { check, type Update } from "@tauri-apps/plugin-updater";
 import {
   CheckCheck,
   CheckSquare,
@@ -68,6 +69,7 @@ import ComposeModal, { type ComposeDraft } from "./components/ComposeModal";
 import MailReader from "./components/MailReader";
 import SettingsModal from "./components/SettingsModal";
 import TitleBar from "./components/TitleBar";
+import UpdateModal from "./components/UpdateModal";
 import { formatDateTime } from "./utils/mailHtml";
 
 type ViewTarget =
@@ -204,6 +206,7 @@ export default function App() {
   const [editingConfigAccount, setEditingConfigAccount] =
     useState<Account | null>(null);
   const [settingsOpen, setSettingsOpen] = useState(false);
+  const [availableUpdate, setAvailableUpdate] = useState<Update | null>(null);
   const [composeOpen, setComposeOpen] = useState(false);
   const [composeDraft, setComposeDraft] = useState<ComposeDraft | null>(null);
   const [listLimit, setListLimit] = useState(300);
@@ -702,6 +705,23 @@ export default function App() {
   useEffect(() => {
     void refreshSidebar();
   }, [refreshSidebar]);
+
+  // 启动 5 秒后后台静默检查更新（失败不打扰；写信中不弹出）
+  useEffect(() => {
+    if (!isTauriRuntime()) return;
+    const timer = window.setTimeout(() => {
+      void check()
+        .then((update) => {
+          if (update) {
+            setAvailableUpdate(update);
+          }
+        })
+        .catch(() => {
+          // 静默检更失败不弹窗打扰用户
+        });
+    }, 5000);
+    return () => window.clearTimeout(timer);
+  }, []);
 
   useEffect(() => {
     if (searchQuery.trim()) return;
@@ -2576,6 +2596,7 @@ export default function App() {
         onChangeAccountSignatures={handleChangeAccountSignatures}
         onClose={() => setSettingsOpen(false)}
         onSaved={(msg) => showToast(msg)}
+        onFoundUpdate={(u) => setAvailableUpdate(u)}
         onImported={() => {
           void refreshSidebar().then(() => {
             void syncAccount()
@@ -2619,6 +2640,13 @@ export default function App() {
           window.setTimeout(syncSentOnce, 3500);
         }}
       />
+      {/* 发现新版本更新弹窗（写信时不强制弹出，避免打断） */}
+      {!composeOpen && (
+        <UpdateModal
+          update={availableUpdate}
+          onClose={() => setAvailableUpdate(null)}
+        />
+      )}
     </div>
   );
 }

@@ -1,6 +1,7 @@
 use crate::core::{keyring, proxy};
 use crate::storage::db::Database;
 use anyhow::{anyhow, Context, Result};
+use futures::stream::{self, StreamExt};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use url::Url;
@@ -299,6 +300,86 @@ async fn translate_batch_google(
     Ok(results)
 }
 
+fn is_qwen_mt_model(model: &str) -> bool {
+    model.trim().to_ascii_lowercase().starts_with("qwen-mt")
+}
+
+async fn translate_batch_qwen_mt(
+    client: &reqwest::Client,
+    endpoint: &str,
+    cfg: &TranslationSettings,
+    batch: &[String],
+) -> Result<Vec<String>> {
+    let target_lang = match cfg.target_lang.as_str() {
+        "zh-TW" | "zh-Hant" => "Traditional Chinese",
+        "en" | "en-US" => "English",
+        "ja" => "Japanese",
+        "ko" => "Korean",
+        _ => "Chinese",
+    };
+
+    // 阿里云 qwen-mt-* 专用翻译模型仅支持 user 角色 + translation_options，4 并发逐段直译，零格式串位
+    let results: Vec<Result<String>> = stream::iter(batch.iter().cloned())
+        .map(|text| {
+            let client = client.clone();
+            let endpoint = endpoint.to_string();
+            let model = cfg.model.trim().to_string();
+            let api_key = cfg.api_key.trim().to_string();
+            async move {
+                if text.trim().is_empty() {
+                    return Ok(text);
+                }
+                let payload = json!({
+                    "model": model,
+                    "messages": [
+                        { "role": "user", "content": text }
+                    ],
+                    "translation_options": {
+                        "source_lang": "auto",
+                        "target_lang": target_lang
+                    }
+                });
+                let mut req = client.post(&endpoint).json(&payload);
+                if !api_key.is_empty() {
+                    req = req.bearer_auth(&api_key);
+                }
+                let resp = req
+                    .send()
+                    .await
+                    .with_context(|| format!("请求 Qwen-MT 翻译接口失败: {endpoint}"))?;
+                let status = resp.status();
+                let body_text = resp.text().await.unwrap_or_default();
+                if !status.is_success() {
+                    return Err(anyhow!(
+                        "Qwen-MT 翻译返回错误 ({}): {}",
+                        status.as_u16(),
+                        body_text.chars().take(240).collect::<String>()
+                    ));
+                }
+                let parsed: Value =
+                    serde_json::from_str(&body_text).context("解析 Qwen-MT 响应 JSON 失败")?;
+                let content = parsed
+                    .get("choices")
+                    .and_then(|c| c.as_array())
+                    .and_then(|a| a.first())
+                    .and_then(|f| f.get("message"))
+                    .and_then(|m| m.get("content"))
+                    .and_then(|s| s.as_str())
+                    .ok_or_else(|| anyhow!("Qwen-MT 响应缺少 choices[0].message.content"))?;
+                Ok(content.trim().to_string())
+            }
+        })
+        .buffered(4)
+        .collect()
+        .await;
+
+    let mut out = Vec::with_capacity(batch.len());
+    for item in results {
+        out.push(item?);
+    }
+    Ok(out)
+}
+
 async fn translate_batch_openai(
     client: &reqwest::Client,
     cfg: &TranslationSettings,
@@ -310,6 +391,11 @@ async fn translate_batch_openai(
     } else {
         format!("{base}/chat/completions")
     };
+
+    // 阿里云 qwen-mt-flash / qwen-mt-turbo / qwen-mt-plus 专用翻译模型协议适配
+    if is_qwen_mt_model(&cfg.model) {
+        return translate_batch_qwen_mt(client, &endpoint, cfg, batch).await;
+    }
 
     let target_label = match cfg.target_lang.as_str() {
         "zh-CN" | "zh" | "zh-Hans" => "简体中文",
@@ -326,26 +412,49 @@ async fn translate_batch_openai(
          3. 专有名词、人名、订单号、代码、URL 和邮箱地址保持准确原样。"
     );
 
-    let payload = json!({
-        "model": cfg.model.trim(),
-        "temperature": 0.1,
-        "messages": [
-            { "role": "system", "content": system_prompt },
-            { "role": "user", "content": input_json }
-        ]
-    });
+    let send_chat = |use_system_role: bool| {
+        let payload = if use_system_role {
+            json!({
+                "model": cfg.model.trim(),
+                "temperature": 0.1,
+                "messages": [
+                    { "role": "system", "content": system_prompt },
+                    { "role": "user", "content": input_json }
+                ]
+            })
+        } else {
+            json!({
+                "model": cfg.model.trim(),
+                "temperature": 0.1,
+                "messages": [
+                    { "role": "user", "content": format!("{system_prompt}\n\n待翻译 JSON 数组：\n{input_json}") }
+                ]
+            })
+        };
+        let mut req = client.post(&endpoint).json(&payload);
+        if !cfg.api_key.trim().is_empty() {
+            req = req.bearer_auth(cfg.api_key.trim());
+        }
+        req.send()
+    };
 
-    let mut req = client.post(&endpoint).json(&payload);
-    if !cfg.api_key.trim().is_empty() {
-        req = req.bearer_auth(cfg.api_key.trim());
-    }
-
-    let resp = req
-        .send()
+    let mut resp = send_chat(true)
         .await
         .with_context(|| format!("请求自定义 AI 翻译接口失败: {endpoint}"))?;
-    let status = resp.status();
-    let body_text = resp.text().await.unwrap_or_default();
+    let mut status = resp.status();
+    let mut body_text = resp.text().await.unwrap_or_default();
+
+    // 兼容部分不支持 system role 的模型（如返回 Role must be in [user, assistant]），自动合并为单条 user 消息重试
+    if status.as_u16() == 400
+        && (body_text.contains("Role must be") || body_text.to_ascii_lowercase().contains("system"))
+    {
+        resp = send_chat(false)
+            .await
+            .with_context(|| format!("重试自定义 AI 翻译接口失败: {endpoint}"))?;
+        status = resp.status();
+        body_text = resp.text().await.unwrap_or_default();
+    }
+
     if !status.is_success() {
         return Err(anyhow!(
             "自定义 AI 翻译返回错误 ({}): {}",

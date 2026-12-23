@@ -1,7 +1,7 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
   "productName": "聚邮",
-  "version": "0.3.9",
+  "version": "0.4.0",
   "identifier": "com.local.emailclient",
   "build": {
     "beforeDevCommand": "npm run dev",
@@ -28,6 +28,7 @@
   },
   "bundle": {
     "active": true,
+    "createUpdaterArtifacts": true,
     "targets": "all",
     "icon": [
       "icons/32x32.png",
@@ -42,6 +43,18 @@
       },
       "wix": {
         "language": "zh-CN"
+      }
+    }
+  },
+  "plugins": {
+    "updater": {
+      "pubkey": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IDUxNzQ3NDk5NjQ5NDE4NDEKUldSQkdKUmttWFIwVVdydTF4ekNSN3NMVy9JVlIxV0xMdE5wd3ljOVk3QVZZc3NNbzFZZlYrUmsK",
+      "endpoints": [
+        "https://ff.dyxiu.cn/latest.json",
+        "https://github.com/xiaoaoke/email/releases/latest/download/latest.json"
+      ],
+      "windows": {
+        "installMode": "passive"
       }
     }
   }
